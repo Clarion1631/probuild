@@ -4,6 +4,7 @@ import { prisma } from "@/lib/prisma";
 import { createRouteDeadline, qbFetch } from "@/lib/quickbooks";
 import { getFreshQBTokens } from "@/lib/quickbooks-payments";
 import { fetchBankRegister, type BankRegisterResult, type BankRegisterRow } from "@/lib/qbo-bank-register";
+import { activeBankAccount } from "@/lib/bank-accounts";
 
 /**
  * GET /api/integrations/bank-ledger/conflict-diagnostic?qbTxnId=<digits>
@@ -34,7 +35,7 @@ import { fetchBankRegister, type BankRegisterResult, type BankRegisterRow } from
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
-export const DIAGNOSTIC_ACCOUNT = "WTB-0723";
+export const DIAGNOSTIC_ACCOUNT = activeBankAccount().label;
 export const DIAGNOSTIC_SOURCE = "QBO_REGISTER";
 export const STATEMENT_SOURCE = "STATEMENT";
 export const ROLLING_WINDOW_DAYS = 60;

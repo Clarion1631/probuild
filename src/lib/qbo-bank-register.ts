@@ -2,6 +2,7 @@ import { qbFetch, type QBTokens } from "@/lib/quickbooks";
 import { prisma } from "@/lib/prisma";
 import { resolveExpenseProjectLabel } from "@/lib/expense-attribution";
 import { isPurchaseType, isMoneyInType, type ClearedStatus } from "@/lib/register-types";
+import { activeBankAccount, activeBankAccountMappingError } from "@/lib/bank-accounts";
 
 /**
  * QuickBooks bank-account REGISTER for the Command Center's Bank page.
@@ -97,7 +98,9 @@ const CACHE_TTL_MS = 120_000;
 const registerCache = new Map<string, { result: BankRegisterResult; at: number }>();
 
 export function bankAccountId(): string {
-    return process.env.QBO_RECEIPT_BANK_ACCOUNT_ID || "154";
+    const mappingError = activeBankAccountMappingError();
+    if (mappingError) throw new Error(mappingError);
+    return activeBankAccount().qboAccountId;
 }
 
 interface GlColData { value?: unknown; id?: unknown }

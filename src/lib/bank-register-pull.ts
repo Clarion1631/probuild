@@ -50,6 +50,7 @@
 
 import { reconcileScanSince, type ReconcileAmbiguousGroup, type ReconcilePairedGroup } from "@/lib/bank-ledger";
 import type { ClearedStatus } from "@/lib/register-types";
+import { activeBankAccount } from "@/lib/bank-accounts";
 
 export interface BankRegisterRowLike {
     date: string;
@@ -90,7 +91,7 @@ export interface BankRegisterIngestLine {
 }
 
 /** The one bank account this register describes. */
-export const BANK_REGISTER_ACCOUNT = "WTB-0723";
+export const BANK_REGISTER_ACCOUNT = activeBankAccount().label;
 
 /** The ingest route's own per-request line cap (MAX_LINES_PER_REQUEST there). */
 export const BANK_REGISTER_CHUNK_SIZE = 500;

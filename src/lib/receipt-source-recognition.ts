@@ -11,6 +11,8 @@
  * behind `sourceRecognitionEnabled === true` AND `isCanonicalReceiptSource`.
  */
 
+import { isKnownBankAccount } from '@/lib/bank-accounts';
+
 /** Bounded settlement allowance (calendar days), not a fuzzy date window. */
 export const RECEIPT_AUTH_SETTLEMENT_MAX_DAYS = 7;
 
@@ -164,13 +166,12 @@ export interface ReceiptSourceLine {
     checkNumber?: string | null;
 }
 
-const CANONICAL_ACCOUNT = 'WTB-0723';
 const CANONICAL_SOURCE = 'STATEMENT';
 const MS_PER_DAY = 86_400_000;
 
 /** Only a negative (debit) safe-integer amount on the canonical statement source, with no check number. */
 export function isCanonicalReceiptSource(line: ReceiptSourceLine): boolean {
-    if (!line || line.account !== CANONICAL_ACCOUNT || line.sourceOfRecord !== CANONICAL_SOURCE) return false;
+    if (!line || !isKnownBankAccount(line.account) || line.sourceOfRecord !== CANONICAL_SOURCE) return false;
     if (!Number.isSafeInteger(line.amountCents) || line.amountCents >= 0) return false;
     if (typeof line.checkNumber === 'string' && line.checkNumber.trim() !== '') return false;
     return true;

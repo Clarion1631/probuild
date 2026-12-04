@@ -2,10 +2,10 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { isValidCalendarDate } from "@/lib/bank-ledger";
+import { isKnownBankAccount } from "@/lib/bank-accounts";
 
 export const dynamic = "force-dynamic";
 
-const ACCOUNT = "WTB-0723";
 const MAX_RANGE_DAYS = 14;
 const REQUIRED_QUERY_KEYS = new Set(["account", "from", "to"]);
 
@@ -130,7 +130,7 @@ export function createBankLedgerStatusHandlers(dependencies: BankLedgerStatusHan
             const account = values.account[0];
             const from = values.from[0];
             const to = values.to[0];
-            if (account !== ACCOUNT) {
+            if (!isKnownBankAccount(account)) {
                 return NextResponse.json({ ok: false, reason: "invalid-account" }, { status: 400 });
             }
             if (!isValidCalendarDate(from) || !isValidCalendarDate(to) || from > to) {
@@ -140,10 +140,10 @@ export function createBankLedgerStatusHandlers(dependencies: BankLedgerStatusHan
                 return NextResponse.json({ ok: false, reason: "range-too-large", maxDays: MAX_RANGE_DAYS }, { status: 400 });
             }
 
-            const imports = await dependencies.listStatementImports({ account: ACCOUNT, from: utcDate(from), to: utcDate(to) });
+            const imports = await dependencies.listStatementImports({ account, from: utcDate(from), to: utcDate(to) });
             return NextResponse.json({
                 ok: true,
-                account: ACCOUNT,
+                account,
                 imports: [...imports]
                     .sort((a, b) => a.periodStart.getTime() - b.periodStart.getTime() || a.periodEnd.getTime() - b.periodEnd.getTime())
                     .map(statementImport => ({

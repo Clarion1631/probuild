@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import sharp from "sharp";
+import { activeBankAccount } from "@/lib/bank-accounts";
 
 const JPEG_MAGIC = Buffer.from([0xff, 0xd8, 0xff]);
 const MIN_IMAGE_BYTES = 5_000;
@@ -153,7 +154,7 @@ export async function preparePrivateBankImage(entry: ManifestEntry, bytes: Buffe
         const storagePath = incoming
             ? `bank-images/wtb-online-incoming/${reference}/${sourceSha}/front-redacted-${digest}.jpg`
             : `bank-images/wtb-online/${reference}/front-redacted-${digest}.jpg`;
-        return { ok: true, row: { kind: incoming ? "DEPOSIT_PHOTO" : "CHECK_FRONT", source, sourceExternalId, account: "WTB-0723", capturedAt, documentDate, fileName, mime: "image/jpeg", byteSize: bytes.length, normalizedCheckNumber: incoming ? null : normalizedCheckNumber(entry.checkNumber), amountCents }, storagePath, secureRef: `secure:${storagePath}`, sha256: digest, storageMetadata: { ...redactionMetadata, redacted_front_sha256: digest, ...(incoming ? { evidence_direction: "incoming", evidence_label: "Incoming check", bank_reference: reference, bank_original_sha256: sourceSha } : {}) } };
+        return { ok: true, row: { kind: incoming ? "DEPOSIT_PHOTO" : "CHECK_FRONT", source, sourceExternalId, account: activeBankAccount().label, capturedAt, documentDate, fileName, mime: "image/jpeg", byteSize: bytes.length, normalizedCheckNumber: incoming ? null : normalizedCheckNumber(entry.checkNumber), amountCents }, storagePath, secureRef: `secure:${storagePath}`, sha256: digest, storageMetadata: { ...redactionMetadata, redacted_front_sha256: digest, ...(incoming ? { evidence_direction: "incoming", evidence_label: "Incoming check", bank_reference: reference, bank_original_sha256: sourceSha } : {}) } };
     } catch {
         return { ok: false, reason: "front is not a decodable JPEG" };
     }

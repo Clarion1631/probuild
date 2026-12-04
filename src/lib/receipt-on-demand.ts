@@ -31,6 +31,7 @@
  *   * A `finish` that fails to record is reported as `unknown`, not `posted`.
  */
 import { createHash } from "node:crypto";
+import { isKnownBankAccount } from "@/lib/bank-accounts";
 import {
     CARD_POST_TIMEOUT_MS,
     buildCardFromItems,
@@ -91,7 +92,7 @@ export interface OnDemandEpochs {
 /** Snapshot the store is asked to read; every field is source truth. */
 export interface PreparedSnapshot {
     bankLineId: string;
-    account: string;                 // must be "WTB-0723"
+    account: string;                 // must be one of our known bank accounts
     sourceOfRecord: string;          // must be "STATEMENT"
     /** POSITIVE debit cents — the amount the statement debited. */
     debitCents: number;
@@ -266,7 +267,7 @@ export function validateSnapshot(
     if (snapshot.bankLineId !== expectedBankLineId) push("bankLineId", "mismatch");
     if (!allowedTargets.includes(snapshot.bankLineId)) push("bankLineId", "not-allowed");
 
-    if (snapshot.account !== "WTB-0723") push("account", "not-canonical");
+    if (!isKnownBankAccount(snapshot.account)) push("account", "not-canonical");
     if (snapshot.sourceOfRecord !== "STATEMENT") push("sourceOfRecord", "not-canonical");
     if (!isPosSafeInt(snapshot.debitCents)) push("debitCents", "not-positive-integer");
 

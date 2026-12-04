@@ -15,6 +15,7 @@ import { cardRecordsOf, recordCardOnIssues } from './receipt-card-history';
 import { loadCardItemTruth } from '@/app/api/cron/receipt-request-cards/route';
 import { recomputeCodesFor } from '@/app/api/cron/receipt-requests/route';
 import { computeOnDemandDigest, validateSnapshot, parseAllowedTargets, toOwnerCard, validDeliveryIdentity, type PreparedSnapshot, type OnDemandDeps, type ClaimResult, type FinishResult } from './receipt-on-demand';
+import { isKnownBankAccount } from '@/lib/bank-accounts';
 
 type Db = Prisma.TransactionClient;
 const SETTING_KEYS = ['bankLedgerEpoch', 'receiptEvidenceEpoch', CYCLE_KEY, SWEEP_MARKER_KEY, 'bankRegisterPullLastSuccess'];
@@ -66,7 +67,7 @@ export function createOnDemandDeps(install: OnDemandStoreInstall = {}): OnDemand
                 statementImport: { select: { id: true, account: true, status: true, contentHash: true } },
             } },
         } });
-        if (!line || line.account !== 'WTB-0723' || line.sourceOfRecord !== 'STATEMENT' || line.state !== 'POSTED'
+        if (!line || !isKnownBankAccount(line.account) || line.sourceOfRecord !== 'STATEMENT' || line.state !== 'POSTED'
             || !Number.isSafeInteger(line.amountCents) || line.amountCents >= 0 || line.qbTxnId || line.probuildExpenseId)
             throw Error('canonical-ineligible');
         if (line.observations.length !== 1) throw Error('statement-proof-incomplete');

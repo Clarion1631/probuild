@@ -228,6 +228,14 @@
       "forced": false
     },
     {
+      "name": "BankImage",
+      "forced": false
+    },
+    {
+      "name": "BankImageMatch",
+      "forced": false
+    },
+    {
       "name": "BankLine",
       "forced": false
     },
