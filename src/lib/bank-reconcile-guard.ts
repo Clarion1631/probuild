@@ -206,10 +206,13 @@ async function recheckCrossSource(
         WHERE "account" = ${currentObservation.account} AND "postedDate" = CAST(${currentObservation.postedDate} AS date)
           AND "amountCents" = ${currentObservation.amountCents} AND "source" = ${QBO_REGISTER_SOURCE}
           AND "bankLineId" IS NULL AND "id" <> ${observation.id}`;
-    const peerLines = await tx.$queryRaw<{ id: string; normalizedPayee: string; rawDescriptor: string | null; checkNumber: string | null }[]>`
-        SELECT bl."id", bl."normalizedPayee", bl."rawDescriptor", bl."checkNumber" FROM "BankLine" bl
+    // Free lines of EVERY source: the exact tier links to any of them, so a
+    // QBO-sourced line carrying this observation's exact key is a claim too.
+    // Only statement lines can make the cross-source pairing non-unique.
+    const peerLines = await tx.$queryRaw<{ id: string; normalizedPayee: string; rawDescriptor: string | null; checkNumber: string | null; sourceOfRecord: string | null }[]>`
+        SELECT bl."id", bl."normalizedPayee", bl."rawDescriptor", bl."checkNumber", bl."sourceOfRecord" FROM "BankLine" bl
         WHERE bl."account" = ${currentLine.account} AND bl."postedDate" = CAST(${currentLine.postedDate} AS date)
-          AND bl."amountCents" = ${currentLine.amountCents} AND bl."sourceOfRecord" = 'STATEMENT' AND bl."id" <> ${line.id}
+          AND bl."amountCents" = ${currentLine.amountCents} AND bl."id" <> ${line.id}
           AND NOT EXISTS (SELECT 1 FROM "BankLineObservation" o WHERE o."bankLineId" = bl."id" AND o."source" = ${QBO_REGISTER_SOURCE})`;
 
     for (const peer of peerObservations) {
@@ -220,7 +223,7 @@ async function recheckCrossSource(
     for (const peer of peerLines) {
         const peerKey = { ...currentLine, normalizedPayee: peer.normalizedPayee, checkNumber: peer.checkNumber ?? null };
         if (pairStillMatches(currentObservation, peerKey)) return CROSS_SOURCE_EXACT_CLAIM;
-        if (isCrossSourceMatch(qbo, { ...peerKey, id: peer.id, rawDescriptor: peer.rawDescriptor })) return CROSS_SOURCE_NOT_UNIQUE;
+        if (peer.sourceOfRecord === "STATEMENT" && isCrossSourceMatch(qbo, { ...peerKey, id: peer.id, rawDescriptor: peer.rawDescriptor })) return CROSS_SOURCE_NOT_UNIQUE;
     }
     return null;
 }

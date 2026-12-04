@@ -688,6 +688,28 @@ test("ORDER-INDEPENDENT exact pass: two observations on one line's key, one corr
     assert.deepEqual(ab.possibleTwins, ba.possibleTwins);
 });
 
+test("EXACT PASS RESERVES corroborated lines first: lines A and B, observations A, A, B — B gets its own line in every order", () => {
+    // Two same-key statement lines with auth tails 1111 and 2222; three same-key
+    // observations, two carrying 1111 and one 2222, in qbTxnId order A, A, B.
+    // The second A must NOT take line B as a fallback and leave B held.
+    const key = "SAME KEY";
+    const qboTail = (tail: string) => QBO_CARD.replace("XXXX1368", `XXXX${tail}`);
+    const stmtTail = (tail: string) => STMT_CARD.replace("62841368", `6284${tail}`);
+    const lineA = cardLine({ id: "bl-a", rawDescriptor: stmtTail("1111"), normalizedPayee: key });
+    const lineB = cardLine({ id: "bl-b", rawDescriptor: stmtTail("2222"), normalizedPayee: key });
+    const a1 = cardObs({ id: "a1", qbTxnId: "100", rawDescriptor: qboTail("1111"), normalizedPayee: key });
+    const a2 = cardObs({ id: "a2", qbTxnId: "200", rawDescriptor: qboTail("1111"), normalizedPayee: key });
+    const b = cardObs({ id: "b", qbTxnId: "300", rawDescriptor: qboTail("2222"), normalizedPayee: key });
+    const orders = [[a1, a2, b], [b, a2, a1], [a2, b, a1], [b, a1, a2]];
+    const plans = orders.map(order => planQboMint(order, [lineA, lineB], NOW));
+    for (const plan of plans) {
+        assert.equal(plan.skipped.statementLineExists, 2, "a1 takes line A, b takes line B");
+        assert.deepEqual(plan.mint, [], "nothing mints beside two existing lines");
+        assert.deepEqual(plan.possibleTwins, [{ observationId: "a2", bankLineIds: ["bl-a"] }], "the surplus A is the one held, against line A");
+    }
+    for (const plan of plans.slice(1)) assert.deepEqual(plan.skipped, plans[0].skipped);
+});
+
 test("ORDER-INDEPENDENT exact pass: with nothing corroborated, qbTxnId decides, not input order", () => {
     const a = obs({ id: "a", qbTxnId: "200" });
     const b = obs({ id: "b", qbTxnId: "100" });
@@ -713,6 +735,20 @@ test("ADOPTION tier 2 leaves rows of an identity the exact tier marked ambiguous
     // Control: outside an ambiguous identity the same tail does adopt.
     const control = planStatementAdoption([cardStmt({ sequence: 1 })], [card], ACCOUNT);
     assert.deepEqual([...control.adopt.entries()], [[1, "bl-card"]]);
+});
+
+test("ADOPTION tier 2 leaves the QBO side of an exact-ambiguous identity alone too", () => {
+    // One statement line on key K against TWO QBO lines on K: one adopts, the
+    // other is the exact tier's leftover. Its auth tail must not let it adopt a
+    // statement row from a DIFFERENT exact key.
+    const keyed = existing({ id: "bl-k1", qbTxnId: "100", sourceOfRecord: "QBO" });
+    const surplus = existing({ id: "bl-k2", qbTxnId: "200", sourceOfRecord: "QBO", rawDescriptor: QBO_CARD });
+    const plan = planStatementAdoption([stmt({ sequence: 0 }), cardStmt({ sequence: 1 })], [keyed, surplus], ACCOUNT);
+    assert.deepEqual([...plan.adopt.entries()], [[0, "bl-k1"]]);
+    assert.deepEqual(plan.mint, [1], "the card row mints rather than adopting the exact tier's leftover");
+    // Control: the same QBO line on its own key does adopt that row.
+    const alone = planStatementAdoption([cardStmt({ sequence: 1 })], [existing({ id: "bl-k2", sourceOfRecord: "QBO", rawDescriptor: QBO_CARD, normalizedPayee: cardObs().normalizedPayee })], ACCOUNT);
+    assert.deepEqual([...alone.adopt.entries()], [[1, "bl-k2"]]);
 });
 
 test("ADOPTION tier 2 parses each side with its own format", () => {

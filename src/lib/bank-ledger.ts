@@ -629,10 +629,12 @@ const STATEMENT_CARD_AUTH = /(?:POS DEB|POS CRE|DBT CRD|INT FEE)\s+\d{4}\s+\d{1,
  * QuickBooks shape, masked ("DBT CRD XXXX XXXXXX XXXX1368-…") or, when the auth
  * number has letters the mask does not touch, verbatim and glued to the next
  * field ("POS DEB 0821 101326 00S6YIPSSEATTLE"). A fully masked token
- * ("XXXXXXXX") or a masked one with more than four digits ("XXXX12345") is no
- * evidence at all and yields no tail.
+ * ("XXXXXXXX"), a masked one with more than four digits ("XXXX12345") or a
+ * verbatim one longer than eight ("123456789") is no evidence at all and
+ * yields no tail. (A glued field is letters, which is why "followed by a
+ * digit" is the overlong test.)
  */
-const QBO_CARD_AUTH = /(?:POS DEB|POS CRE|DBT CRD|INT FEE)\s*(?:X{4}|\d{4})\s+(?:X{6}|\d{6})\s+(?:X{4}(\d{4})(?!\d)|(?!X{4})([0-9A-Z]{8}))/;
+const QBO_CARD_AUTH = /(?:POS DEB|POS CRE|DBT CRD|INT FEE)\s*(?:X{4}|\d{4})\s+(?:X{6}|\d{6})\s+(?:X{4}(\d{4})(?!\d)|(?!X{4})([0-9A-Z]{8})(?!\d))/;
 /** `(?!\d)`, not `\b`: QuickBooks glues the next field on ("C#6098DBT"), which `\b` refuses. Same rule as resolveReceiptOwner. */
 const CARD_TAIL = /\bC#\s*(\d{4})(?!\d)/;
 

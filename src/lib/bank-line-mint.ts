@@ -340,11 +340,14 @@ export function planQboMint(
         eligible.push(obs);
     }
 
-    // Tier 1, PER IDENTITY, so input order cannot decide who gets a line: within
-    // one key the observations a free line corroborates claim first (and claim
-    // THAT line), then the rest in qbTxnId order, exactly as adoption orders.
-    // A canonical line for the transaction already exists and is free; reconcile
-    // links it, and minting here would be the twin.
+    // Tier 1, PER IDENTITY, so input order cannot decide who gets a line, in two
+    // passes over the observations in qbTxnId order (exactly as adoption
+    // orders): first every line a free statement line's evidence ties to one
+    // of them is RESERVED for that observation; only then do the rest take
+    // whatever lines are left. A fallback claim must never take a line whose
+    // own observation is still waiting for it. A canonical line for the
+    // transaction already exists and is free; reconcile links it, and minting
+    // here would be the twin.
     const byKey = new Map<string, MintCandidateObservation[]>();
     for (const obs of eligible) {
         const key = bankLineIdentityKey(obs);
@@ -355,13 +358,19 @@ export function planQboMint(
     const unplaced = new Set<string>();
     for (const [key, group] of byKey) {
         const lines = free.get(key) ?? [];
-        const corroborated = (obs: MintCandidateObservation) => lines.some(line => line.sourceOfRecord === "STATEMENT" && isCrossSourceMatch(obs, line));
-        const ordered = [...group].sort((a, b) =>
-            Number(corroborated(b)) - Number(corroborated(a)) || compareByTxnId(a, b));
+        const ordered = [...group].sort(compareByTxnId);
+        const placed = new Set<string>();
         for (const obs of ordered) {
-            if (lines.length === 0) { unplaced.add(obs.id); continue; }
             const own = lines.findIndex(line => line.sourceOfRecord === "STATEMENT" && isCrossSourceMatch(obs, line));
-            claimed.add(lines.splice(own >= 0 ? own : 0, 1)[0].id);
+            if (own < 0) continue;
+            claimed.add(lines.splice(own, 1)[0].id);
+            placed.add(obs.id);
+            plan.skipped.statementLineExists++;
+        }
+        for (const obs of ordered) {
+            if (placed.has(obs.id)) continue;
+            if (lines.length === 0) { unplaced.add(obs.id); continue; }
+            claimed.add(lines.shift()!.id);
             plan.skipped.statementLineExists++;
         }
     }
@@ -529,6 +538,9 @@ export function planStatementAdoption(
         else linesByKey.set(key, [line.sequence]);
     }
 
+    // Identities where the two sides' counts differed: on EITHER side, the
+    // leftovers of such a group are the exact tier's unresolved call.
+    const ambiguousKeys = new Set<string>();
     for (const [key, sequences] of linesByKey) {
         const candidates = candidatesByKey.get(key) ?? [];
         // Statement order is the statement's own sequence — already stable.
@@ -541,16 +553,17 @@ export function planStatementAdoption(
         // mint (the statement is the source that says how many there were);
         // surfaced so a human can see QBO under-reported.
         if (ordered.length > candidates.length && candidates.length > 0) plan.ambiguous.push(key);
+        if (candidates.length > 0 && ordered.length !== candidates.length) ambiguousKeys.add(key);
     }
 
     // Tier 2. Statement rows carry no id of their own here, so the sequence
-    // stands in for one. Rows of an identity the exact tier already marked
-    // ambiguous stay out, as in reconcileCrossSource: that is a human's call,
-    // not something a corroborator settles quietly. QuickBooks rows go on the
-    // LEFT, statement rows on the right: each is parsed with its own format.
-    const ambiguousKeys = new Set(plan.ambiguous);
+    // stands in for one. Rows of an identity the exact tier left ambiguous stay
+    // out ON BOTH SIDES, as in reconcileCrossSource: that is a human's call, not
+    // something a corroborator settles quietly. QuickBooks rows go on the LEFT,
+    // statement rows on the right: each is parsed with its own format.
     const adopted = new Set(plan.adopt.values());
-    const unadopted = adoptableLines.filter(line => line.sourceOfRecord === "QBO" && !adopted.has(line.id));
+    const unadopted = adoptableLines.filter(line => line.sourceOfRecord === "QBO" && !adopted.has(line.id)
+        && !(line.normalizedPayee !== "" && ambiguousKeys.has(bankLineIdentityKey(line))));
     const minting = statementLines
         .filter(line => !plan.adopt.has(line.sequence) && line.normalizedPayee !== ""
             && !ambiguousKeys.has(bankLineIdentityKey({ ...line, account })))

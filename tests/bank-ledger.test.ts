@@ -397,6 +397,12 @@ test("crossSourceEvidence reads the auth tail and card from both formats", async
     await t.test("a FULLY masked QuickBooks token is no evidence (it used to read as tail \"XXXX\")", () => {
         assert.equal(crossSourceEvidence({ rawDescriptor: "LOWES C#6098DBT CRD XXXX XXXXXX XXXXXXXX-MISCELLANEOUS DEBIT", checkNumber: null }, "QBO").authTail, null);
     });
+    await t.test("an OVERLONG verbatim QuickBooks token is no evidence (it used to read its first eight)", () => {
+        assert.equal(crossSourceEvidence({ rawDescriptor: "AMAZON.COMPOS DEB 0821 101326 123456789SEATTLE WA C#6098", checkNumber: null }, "QBO").authTail, null);
+        assert.equal(crossSourceEvidence({ rawDescriptor: "AMAZON.COMPOS DEB 0821 101326 00S6YIPS9SEATTLE WA C#6098", checkNumber: null }, "QBO").authTail, null);
+        // Control: exactly eight, glued to letters, still reads.
+        assert.equal(crossSourceEvidence({ rawDescriptor: "AMAZON.COMPOS DEB 0821 101326 12345678SEATTLE WA C#6098", checkNumber: null }, "QBO").authTail, "5678");
+    });
     await t.test("an OVERLONG masked token is no evidence", () => {
         assert.equal(crossSourceEvidence({ rawDescriptor: "LOWES C#6098DBT CRD XXXX XXXXXX XXXX12345-MISCELLANEOUS DEBIT", checkNumber: null }, "QBO").authTail, null);
         assert.equal(crossSourceEvidence({ rawDescriptor: "LOWES C#6098 DBT CRD 2331 10/23/26 628413689", checkNumber: null }, "STATEMENT").authTail, null);
