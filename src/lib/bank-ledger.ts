@@ -307,6 +307,8 @@ export interface ReconcileObservation {
      * equal-cardinality group is paired by sorted order below.
      */
     qbTxnId?: string | null;
+    /** The verbatim descriptor. Read ONLY by the cross-source tier (`reconcileCrossSource`); absent means that tier has no card evidence for this row. */
+    rawDescriptor?: string | null;
 }
 
 export interface ReconcileBankLine {
@@ -317,6 +319,10 @@ export interface ReconcileBankLine {
     amountCents: number;
     normalizedPayee: string;
     checkNumber: string | null;
+    /** As on ReconcileObservation: cross-source evidence only, never part of the exact key. */
+    rawDescriptor?: string | null;
+    /** BankLine.sourceOfRecord. The cross-source tier links only to "STATEMENT" lines; absent reads as not one. */
+    sourceOfRecord?: string;
 }
 
 export interface ReconcileLink {
@@ -493,6 +499,10 @@ const reconcileKey = bankLineIdentity;
  * real choice — some member on the larger side must go unlinked, and nothing in
  * the data says which — so it remains a human's call, reported and never
  * guessed.
+ *
+ * This is the EXACT tier. QuickBooks reformats the bank's descriptor, so its
+ * rows almost never share a payee key with the statement; `reconcileCrossSource`
+ * below is the second tier that pairs those by corroborating evidence instead.
  */
 export function reconcileObservations(
     observations: ReconcileObservation[],
@@ -575,6 +585,234 @@ function compareObservationsForPairing(a: ReconcileObservation, b: ReconcileObse
 function compareBankLinesForPairing(a: ReconcileBankLine, b: ReconcileBankLine): number {
     if (a.postedDate !== b.postedDate) return a.postedDate < b.postedDate ? -1 : 1;
     return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+// ── Cross-source tier (QuickBooks register ↔ statement) ─────────────────────
+
+/**
+ * WHY A SECOND TIER EXISTS. QuickBooks does not store the bank's descriptor; it
+ * stores a reformatted copy. One card swipe reads
+ *
+ *   statement  "MISCELLANEOUS DEBIT AMAZON MKTPL*5P8CX1MR2 Amzn.com/bill WA C#6098 DBT CRD 2331 10/23/26 62841368"
+ *   QuickBooks "AMAZON MKTPL*5P8CX1MR2Amzn.combill WA C#6098DBT CRD XXXX XXXXXX XXXX1368-MISCELLANEOUS DEBIT"
+ *
+ * (fields glued, the rail type moved to the end, time/date/auth masked), so the
+ * two normalized payees never agree and the exact key linked 0 of 942 QBO
+ * observations in production. Rewriting `normalizePayee` to collapse both shapes
+ * would change every stored key and the links already made from them, so this
+ * tier leaves the key alone and is tried ONLY where the exact key failed.
+ *
+ * It never compares payee text. A pair qualifies on same account + same
+ * postedDate + same amountCents AND one corroborator both formats preserve:
+ *   - equal check numbers, or
+ *   - equal card-authorization tails (the last 4 of the statement's auth number
+ *     is exactly what QuickBooks leaves unmasked, "XXXX1368"), with the card
+ *     itself (C#dddd) agreeing whenever both sides name one;
+ * and only when that pairing is UNIQUE on both sides. Anything else stays
+ * unlinked and is reported, never guessed. Text likeness is not a corroborator.
+ */
+export interface CrossSourceEvidence {
+    checkNumber: string | null;
+    /** Last 4 characters of the card-rail authorization number, read from either format. */
+    authTail: string | null;
+    /** The card's own last 4, from "C#dddd". */
+    cardTail: string | null;
+}
+
+/**
+ * Statement shape: "DBT CRD 2331 10/23/26 62841368", "POS DEB 1036 10/08/26 00489392 VANCOUVER".
+ * The rail markers are normalizePayee's own cut markers. Exactly eight
+ * characters, never a mask.
+ */
+const STATEMENT_CARD_AUTH = /(?:POS DEB|POS CRE|DBT CRD|INT FEE)\s+\d{4}\s+\d{1,2}\/\d{1,2}\/\d{2,4}\s+(?!X{4})([0-9A-Z]{8})(?![0-9A-Z])/;
+/**
+ * QuickBooks shape, masked ("DBT CRD XXXX XXXXXX XXXX1368-…") or, when the auth
+ * number has letters the mask does not touch, verbatim and glued to the next
+ * field ("POS DEB 0821 101326 00S6YIPSSEATTLE"). A fully masked token
+ * ("XXXXXXXX") or a masked one with more than four digits ("XXXX12345") is no
+ * evidence at all and yields no tail.
+ */
+const QBO_CARD_AUTH = /(?:POS DEB|POS CRE|DBT CRD|INT FEE)\s*(?:X{4}|\d{4})\s+(?:X{6}|\d{6})\s+(?:X{4}(\d{4})(?!\d)|(?!X{4})([0-9A-Z]{8}))/;
+/** `(?!\d)`, not `\b`: QuickBooks glues the next field on ("C#6098DBT"), which `\b` refuses. Same rule as resolveReceiptOwner. */
+const CARD_TAIL = /\bC#\s*(\d{4})(?!\d)/;
+
+/** Which source a descriptor came from. Each side is parsed ONLY with its own format. */
+export type CrossSourceSide = "QBO" | "STATEMENT";
+
+/**
+ * BY SOURCE, never by guessing the shape: the QuickBooks pattern reads only a
+ * QuickBooks observation and the statement pattern only a statement line, so
+ * two statement-shaped descriptors (or two QuickBooks-shaped ones) can never
+ * corroborate each other.
+ */
+export function crossSourceEvidence(
+    row: { rawDescriptor?: string | null; checkNumber: string | null },
+    side: CrossSourceSide,
+): CrossSourceEvidence {
+    const raw = (row.rawDescriptor ?? "").toUpperCase();
+    const match = (side === "QBO" ? QBO_CARD_AUTH : STATEMENT_CARD_AUTH).exec(raw);
+    const token = match?.[1] ?? match?.[2] ?? null;
+    return {
+        checkNumber: row.checkNumber?.trim() || null,
+        authTail: token ? token.slice(-4) : null,
+        cardTail: CARD_TAIL.exec(raw)?.[1] ?? null,
+    };
+}
+
+/** Positive proof two rows are one transaction, given they already share account, date and amount. */
+export function crossSourceCorroborates(a: CrossSourceEvidence, b: CrossSourceEvidence): boolean {
+    if (a.checkNumber !== null && b.checkNumber !== null) return a.checkNumber === b.checkNumber;
+    if (a.cardTail !== null && b.cardTail !== null && a.cardTail !== b.cardTail) return false;
+    return a.authTail !== null && a.authTail === b.authTail;
+}
+
+/** Positive proof two rows are DIFFERENT transactions: a field both sides carry disagrees. */
+export function crossSourceContradicts(a: CrossSourceEvidence, b: CrossSourceEvidence): boolean {
+    const differ = (x: string | null, y: string | null) => x !== null && y !== null && x !== y;
+    return differ(a.checkNumber, b.checkNumber) || differ(a.authTail, b.authTail) || differ(a.cardTail, b.cardTail);
+}
+
+export interface CrossSourceRow {
+    id: string;
+    account: string;
+    /** YYYY-MM-DD */
+    postedDate: string;
+    amountCents: number;
+    normalizedPayee: string;
+    rawDescriptor?: string | null;
+    checkNumber: string | null;
+}
+
+/**
+ * The one cross-source rule for a single pair: `qbo` is the QuickBooks row,
+ * `statement` the statement line. Re-applied by the reconcile guard to the rows
+ * as they are at write time.
+ *
+ * Accepted residual: if each source holds only ONE of two same-card, same-day,
+ * same-amount purchases whose auth numbers share their last 4, those two pair.
+ */
+export function isCrossSourceMatch(qbo: CrossSourceRow, statement: CrossSourceRow): boolean {
+    if (qbo.normalizedPayee === "" || statement.normalizedPayee === "") return false;
+    if (qbo.account !== statement.account || qbo.postedDate !== statement.postedDate || qbo.amountCents !== statement.amountCents) return false;
+    return crossSourceCorroborates(crossSourceEvidence(qbo, "QBO"), crossSourceEvidence(statement, "STATEMENT"));
+}
+
+export type CrossSourceBasis = "check-number" | "card-auth";
+
+/** Rows that corroborated something but not one-to-one: left unlinked, reported. Not a reconcile `ambiguous` group and must never gate the pull's freshness stamp. */
+export interface CrossSourceUnresolved {
+    account: string;
+    postedDate: string;
+    amountCents: number;
+    leftIds: string[];
+    rightIds: string[];
+}
+
+/**
+ * Pairs rows across the two sources by the cross-source rule. `left` is ALWAYS
+ * the QuickBooks side and `right` ALWAYS the statement side; each is parsed
+ * with its own format. Within one account+date+amount slot, a left row and a
+ * right row pair only when each is the OTHER's only corroborated candidate; a
+ * row with two corroborated candidates (or a candidate claimed twice) pairs
+ * with nothing. Deterministic: slots and rows are visited in sorted order, so
+ * input order never matters.
+ */
+export function pairCrossSource<L extends CrossSourceRow, R extends CrossSourceRow>(
+    left: readonly L[],
+    right: readonly R[],
+): { pairs: Array<{ left: L; right: R; evidence: CrossSourceBasis }>; unresolved: CrossSourceUnresolved[] } {
+    const slotOf = (row: CrossSourceRow) => JSON.stringify([row.account, row.postedDate, row.amountCents]);
+    const bySlot = <T extends CrossSourceRow>(rows: readonly T[]) => {
+        const map = new Map<string, T[]>();
+        for (const row of rows) {
+            if (row.normalizedPayee === "") continue;
+            const group = map.get(slotOf(row));
+            if (group) group.push(row);
+            else map.set(slotOf(row), [row]);
+        }
+        return map;
+    };
+    const byId = (a: CrossSourceRow, b: CrossSourceRow) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    const leftBySlot = bySlot(left);
+    const rightBySlot = bySlot(right);
+
+    const pairs: Array<{ left: L; right: R; evidence: CrossSourceBasis }> = [];
+    const unresolved: CrossSourceUnresolved[] = [];
+    for (const slot of [...leftBySlot.keys()].sort()) {
+        const rights = [...(rightBySlot.get(slot) ?? [])].sort(byId);
+        if (rights.length === 0) continue;
+        const lefts = [...(leftBySlot.get(slot) ?? [])].sort(byId);
+        const rightEvidence = new Map(rights.map(r => [r.id, crossSourceEvidence(r, "STATEMENT")]));
+        const candidates = new Map<string, R[]>();
+        const claimants = new Map<string, L[]>();
+        for (const l of lefts) {
+            const evidence = crossSourceEvidence(l, "QBO");
+            const hits = rights.filter(r => crossSourceCorroborates(evidence, rightEvidence.get(r.id)!));
+            candidates.set(l.id, hits);
+            for (const r of hits) claimants.set(r.id, [...(claimants.get(r.id) ?? []), l]);
+        }
+        const leftover = { leftIds: [] as string[], rightIds: new Set<string>() };
+        for (const l of lefts) {
+            const hits = candidates.get(l.id) ?? [];
+            if (hits.length === 0) continue;
+            if (hits.length === 1 && claimants.get(hits[0].id)?.length === 1) {
+                const both = crossSourceEvidence(l, "QBO").checkNumber !== null && rightEvidence.get(hits[0].id)!.checkNumber !== null;
+                pairs.push({ left: l, right: hits[0], evidence: both ? "check-number" : "card-auth" });
+                continue;
+            }
+            leftover.leftIds.push(l.id);
+            for (const r of hits) leftover.rightIds.add(r.id);
+        }
+        if (leftover.leftIds.length > 0) {
+            const [account, postedDate, amountCents] = JSON.parse(slot) as [string, string, number];
+            unresolved.push({ account, postedDate, amountCents, leftIds: leftover.leftIds, rightIds: [...leftover.rightIds].sort() });
+        }
+    }
+    return { pairs, unresolved };
+}
+
+/** A tier-2 link. `basis` is what tells the persistence guard to re-verify THIS rule rather than the exact key. */
+export interface CrossSourceLink extends ReconcileLink {
+    basis: "cross-source";
+    evidence: CrossSourceBasis;
+}
+
+/**
+ * Reconcile's second tier, run over what `reconcileObservations` left behind.
+ *
+ * Every row the exact tier touched — linked, paired by order, or reported
+ * ambiguous — is out of scope here: exact-key ambiguity is a human's call and
+ * is not something a corroborator gets to settle quietly. Unresolved rows here
+ * are reported separately from `ambiguous`, because they are not an unsettled
+ * register (the freshness stamp's question); they are the ordinary residue of
+ * rails that carry no corroborator at all (ACH, payroll, deposits).
+ *
+ * Candidates are STATEMENT-sourced lines only (fail closed when the source is
+ * not given). Observations whose qbTxnId is in `excludeQbTxnIds` — the
+ * restatement conflict store, the same exclusion the mint uses — are skipped:
+ * linking one blocks its reviewed repair path (bank-source-refresh refuses a
+ * linked observation).
+ */
+export function reconcileCrossSource(
+    observations: ReconcileObservation[],
+    bankLines: ReconcileBankLine[],
+    exact: ReconcileResult,
+    excludeQbTxnIds: ReadonlySet<string> = new Set(),
+): { links: CrossSourceLink[]; unresolved: CrossSourceUnresolved[] } {
+    const settledObservations = new Set(exact.links.map(l => l.observationId));
+    const settledLines = new Set(exact.links.map(l => l.bankLineId));
+    for (const group of exact.ambiguous) {
+        for (const id of group.observationIds) settledObservations.add(id);
+        for (const id of group.bankLineIds) settledLines.add(id);
+    }
+    const { pairs, unresolved } = pairCrossSource(
+        observations.filter(o => o.bankLineId === null && !settledObservations.has(o.id) && !(o.qbTxnId && excludeQbTxnIds.has(o.qbTxnId))),
+        bankLines.filter(l => !settledLines.has(l.id) && l.sourceOfRecord === "STATEMENT"),
+    );
+    return {
+        links: pairs.map(p => ({ observationId: p.left.id, bankLineId: p.right.id, basis: "cross-source", evidence: p.evidence })),
+        unresolved,
+    };
 }
 
 // ── Refund sign validation ───────────────────────────────────────────────

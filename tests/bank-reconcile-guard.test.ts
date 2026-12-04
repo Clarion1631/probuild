@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+    CROSS_SOURCE_EXACT_CLAIM,
+    CROSS_SOURCE_NOT_UNIQUE,
     STALE_RECONCILE_PLAN,
     pairStillMatches,
     guardAndLinkObservation,
@@ -13,15 +15,21 @@ import {
 import { normalizePayee, reconcileObservations } from "../src/lib/bank-ledger";
 
 interface ObsRow { id: string; account: string; source: string; bankLineId: string | null; amountCents: number; rawDescriptor: string | null; checkNumber: string | null; postedDate: string }
-interface LineRow { id: string; account: string; amountCents: number; normalizedPayee: string; checkNumber: string | null; postedDate: string }
+interface LineRow { id: string; account: string; amountCents: number; normalizedPayee: string; checkNumber: string | null; postedDate: string; rawDescriptor?: string | null; sourceOfRecord?: string }
+interface PeerObs { id: string; rawDescriptor: string | null; checkNumber: string | null }
+interface PeerLine { id: string; normalizedPayee: string; rawDescriptor: string | null; checkNumber: string | null }
 
-function fakeTx(state: { obs: ObsRow | null; line: LineRow | null; claimed?: boolean }) {
+function fakeTx(state: { obs: ObsRow | null; line: LineRow | null; claimed?: boolean; peerObservations?: PeerObs[]; peerLines?: PeerLine[] }) {
     const calls: { kind: string; sql?: string; args?: unknown }[] = [];
     const tx = {
         $executeRaw: async (s: TemplateStringsArray, ...v: unknown[]) => { calls.push({ kind: "exec", sql: s.join("?"), args: v }); },
         $queryRaw: async (s: TemplateStringsArray, ...v: unknown[]) => {
             const sql = s.join("?");
             calls.push({ kind: "query", sql, args: v });
+            // The cross-source uniqueness re-check: its two slot reads.
+            // Lines first: that query's NOT EXISTS also names "BankLineObservation".
+            if (sql.includes('"amountCents" =') && sql.includes('FROM "BankLine" bl')) return state.peerLines ?? [];
+            if (sql.includes('"amountCents" =') && sql.includes('FROM "BankLineObservation"')) return state.peerObservations ?? [];
             if (sql.includes('FROM "BankLineObservation"') && sql.includes("FOR UPDATE")) return state.obs ? [state.obs] : [];
             if (sql.includes('FROM "BankLine"') && sql.includes("FOR UPDATE")) return state.line ? [state.line] : [];
             if (sql.includes('"bankLineId" =')) return state.claimed ? [{ id: "other" }] : [];
@@ -116,6 +124,94 @@ test("reconcile guard preserves planner check-number rules including asymmetric 
         const planned = reconcileObservations([observation], [candidate]);
         assert.equal(pairStillMatches(observation, candidate), planned.links.length === 1, `check ${left} / ${right}`);
     }
+});
+
+// ── The cross-source branch ─────────────────────────────────────────────────
+
+const QBO_CARD = "AMAZON MKTPL*5P8CX1MR2Amzn.combill WA C#6098DBT CRD XXXX XXXXXX XXXX1368-MISCELLANEOUS DEBIT";
+const STMT_CARD = "MISCELLANEOUS DEBIT AMAZON MKTPL*5P8CX1MR2 Amzn.com/bill WA C#6098 DBT CRD 2331 08/31/26 62841368";
+const obsKey: ExpectedMatchKey = { ...key, normalizedPayee: normalizePayee(QBO_CARD) };
+const lineKey: ExpectedMatchKey = { ...key, normalizedPayee: normalizePayee(STMT_CARD) };
+function crossState(lineRaw = STMT_CARD, over: { peerObservations?: PeerObs[]; peerLines?: PeerLine[]; sourceOfRecord?: string } = {}) {
+    return {
+        obs: obs({ rawDescriptor: QBO_CARD }),
+        line: line({ normalizedPayee: lineKey.normalizedPayee, rawDescriptor: lineRaw, sourceOfRecord: over.sourceOfRecord ?? "STATEMENT" }),
+        peerObservations: over.peerObservations,
+        peerLines: over.peerLines,
+    };
+}
+const crossLink = () => link({ basis: "cross-source", expectedObservation: obsKey, expectedBankLine: lineKey });
+
+test("reconcile guard: a cross-source link is re-verified by the cross-source rule and linked", async () => {
+    const state = crossState();
+    const result = await guardAndLinkObservation(fakeTx(state).tx, link({ basis: "cross-source", expectedObservation: obsKey, expectedBankLine: lineKey }));
+    assert.deepEqual(result, { ok: true });
+    assert.equal(state.obs.bankLineId, "bl-1");
+});
+
+test("reconcile guard: a cross-source link whose line's auth number moved after planning is refused", async () => {
+    // normalizePayee strips the auth number, so the snapshot alone cannot see
+    // this move; re-reading the rule from the CURRENT text is what catches it.
+    const state = crossState(STMT_CARD.replace("62841368", "62849999"));
+    const { tx, calls } = fakeTx(state);
+    assert.deepEqual(await guardAndLinkObservation(tx, link({ basis: "cross-source", expectedObservation: obsKey, expectedBankLine: lineKey })), { ok: false, reason: STALE_RECONCILE_PLAN });
+    assert.equal(state.obs.bankLineId, null);
+    assert.equal(calls.some(c => c.kind === "update"), false);
+});
+
+test("reconcile guard: an UNMARKED link never gets the cross-source rule", async () => {
+    const state = crossState();
+    assert.deepEqual(await guardAndLinkObservation(fakeTx(state).tx, link({ expectedObservation: obsKey, expectedBankLine: lineKey })), { ok: false, reason: STALE_RECONCILE_PLAN });
+    assert.equal(state.obs.bankLineId, null);
+});
+
+test("reconcile guard: a cross-source link to a line that is no longer statement-sourced is refused", async () => {
+    const state = crossState(STMT_CARD, { sourceOfRecord: "QBO" });
+    assert.deepEqual(await guardAndLinkObservation(fakeTx(state).tx, crossLink()), { ok: false, reason: STALE_RECONCILE_PLAN });
+    assert.equal(state.obs.bankLineId, null);
+});
+
+test("reconcile guard: UNIQUENESS is re-checked under the lock, on both sides", async t => {
+    await t.test("a second free statement line that corroborates the observation appeared: skipped, reported", async () => {
+        const state = crossState(STMT_CARD, { peerLines: [{ id: "bl-2", normalizedPayee: "SOMETHING", rawDescriptor: STMT_CARD.replace("2331", "2332"), checkNumber: null }] });
+        const { tx, calls } = fakeTx(state);
+        assert.deepEqual(await guardAndLinkObservation(tx, crossLink()), { ok: false, reason: CROSS_SOURCE_NOT_UNIQUE });
+        assert.equal(state.obs.bankLineId, null);
+        assert.equal(calls.some(c => c.kind === "update"), false);
+    });
+    await t.test("a second unlinked observation that corroborates the line appeared: skipped, reported", async () => {
+        const state = crossState(STMT_CARD, { peerObservations: [{ id: "obs-2", rawDescriptor: QBO_CARD, checkNumber: null }] });
+        assert.deepEqual(await guardAndLinkObservation(fakeTx(state).tx, crossLink()), { ok: false, reason: CROSS_SOURCE_NOT_UNIQUE });
+        assert.equal(state.obs.bankLineId, null);
+    });
+    await t.test("another observation now carries the line's EXACT key: the exact tier's claim wins", async () => {
+        const state = crossState(STMT_CARD, { peerObservations: [{ id: "obs-2", rawDescriptor: STMT_CARD, checkNumber: null }] });
+        assert.deepEqual(await guardAndLinkObservation(fakeTx(state).tx, crossLink()), { ok: false, reason: CROSS_SOURCE_EXACT_CLAIM });
+    });
+    await t.test("another free line now carries the observation's EXACT key: the exact tier's claim wins", async () => {
+        const state = crossState(STMT_CARD, { peerLines: [{ id: "bl-2", normalizedPayee: obsKey.normalizedPayee, rawDescriptor: "ANYTHING", checkNumber: null }] });
+        assert.deepEqual(await guardAndLinkObservation(fakeTx(state).tx, crossLink()), { ok: false, reason: CROSS_SOURCE_EXACT_CLAIM });
+    });
+    await t.test("peers that neither corroborate nor share a key do not block the link (control)", async () => {
+        const state = crossState(STMT_CARD, {
+            peerObservations: [{ id: "obs-2", rawDescriptor: QBO_CARD.replace("XXXX1368", "XXXX5555"), checkNumber: null }],
+            peerLines: [{ id: "bl-2", normalizedPayee: "OTHER", rawDescriptor: STMT_CARD.replace("62841368", "62845555"), checkNumber: null }],
+        });
+        assert.deepEqual(await guardAndLinkObservation(fakeTx(state).tx, crossLink()), { ok: true });
+        assert.equal(state.obs.bankLineId, "bl-1");
+    });
+    await t.test("an EXACT-basis link never runs the slot reads", async () => {
+        const { tx, calls } = fakeTx({ obs: obs(), line: line() });
+        assert.deepEqual(await guardAndLinkObservation(tx, link()), { ok: true });
+        assert.equal(calls.some(c => c.sql?.includes('"amountCents" =')), false);
+    });
+});
+
+test("reconcile guard: the guard's SELECT reads the line's descriptor the cross-source rule needs", async () => {
+    const { tx, calls } = fakeTx(crossState());
+    await guardAndLinkObservation(tx, link({ basis: "cross-source", expectedObservation: obsKey, expectedBankLine: lineKey }));
+    const lineSelect = calls.find(c => c.sql?.includes('FROM "BankLine"') && c.sql.includes("FOR UPDATE"));
+    assert.match(lineSelect?.sql ?? "", /"rawDescriptor"/);
 });
 
 test("reconcile guard accepts unchanged deterministic duplicate pairings", async () => {

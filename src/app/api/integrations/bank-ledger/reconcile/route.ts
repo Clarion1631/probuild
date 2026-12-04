@@ -3,6 +3,7 @@ import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import {
     normalizePayee,
+    reconcileCrossSource,
     reconcileObservations,
     reconcileScanSince,
     type ReconcileObservation,
@@ -12,6 +13,7 @@ import {
     type ReconcilePairedGroup,
 } from "@/lib/bank-ledger";
 import { guardAndLinkObservation, lockBankLineIdentity, toExpectedSnapshot, type GuardedReconcileLink } from "@/lib/bank-reconcile-guard";
+import { BANK_PULL_CONFLICT_KEY, parseBankPullConflicts } from "@/lib/pipeline-health";
 import { bumpBankLedgerEpoch } from "@/lib/bank-ledger-epoch";
 
 export const dynamic = "force-dynamic";
@@ -38,6 +40,15 @@ export const maxDuration = 60;
  * deterministically in sorted order and reported in `pairedByOrder` (Codex
  * PR #443 gate round 33, finding 2 — see reconcileObservations for why that
  * is a rule rather than a guess).
+ *
+ * THAT EXACT KEY ALMOST NEVER HOLDS ACROSS SOURCES, because QuickBooks stores a
+ * reformatted copy of the bank's descriptor. So whatever the exact tier did not
+ * touch then goes through `reconcileCrossSource` (src/lib/bank-ledger.ts): same
+ * account+date+amount AND an equal check number or card-authorization tail,
+ * unique on both sides. Those links carry `basis: "cross-source"` so the
+ * persistence guard re-verifies THAT rule. What it cannot pair is returned as
+ * `crossSourceUnresolved`, which is NOT `ambiguous` and never gates anything:
+ * rails with no corroborator (ACH, payroll, deposits) are its normal residue.
  *
  * THE SCAN IS BOUNDED (same gate, same finding). It used to read every
  * unlinked observation and every candidate line in the table, so one
@@ -88,11 +99,23 @@ const MAX_ACCOUNT_LEN = 64;
 
 // Bounded so one interactive transaction never has to carry an unbounded
 // number of statements against Prisma's 5s default transaction timeout
-// (Codex round-3 new blocker) — 200 links is at most 600 statements
-// (SAVEPOINT + updateMany + RELEASE/ROLLBACK) per chunk, comfortably inside
+// (Codex round-3 new blocker). An exact link costs 6 statements (SAVEPOINT,
+// two FOR UPDATE reads, the claim check, updateMany, RELEASE or ROLLBACK TO),
+// so 200 links is up to 1,200 statements per chunk inside
 // RECONCILE_TX_TIMEOUT_MS below.
 const RECONCILE_CHUNK_SIZE = 200;
+// A cross-source link costs 8 (the same 6 plus the guard's two slot reads for
+// uniqueness), and the first night after this tier ships brings a whole
+// backlog of them at once. 50 per chunk is 400 statements, a third of an exact
+// chunk; with RECONCILE_MAX_CHUNKS_PER_INVOCATION that is 100 links per run,
+// and `remaining` carries the rest to the continuation runs that follow.
+const RECONCILE_CROSS_SOURCE_CHUNK_SIZE = 50;
 const RECONCILE_TX_TIMEOUT_MS = 20_000;
+
+/** The chunk size for one persist call: the smaller cross-source size as soon as any link in it is cross-source. */
+export function reconcileChunkSize(links: ReadonlyArray<{ basis?: "cross-source" }>): number {
+    return links.some(link => link.basis === "cross-source") ? RECONCILE_CROSS_SOURCE_CHUNK_SIZE : RECONCILE_CHUNK_SIZE;
+}
 
 // Codex round-4 fix 3: bounds how many chunks a SINGLE invocation runs, so
 // worst case (2 * 20s = 40s) stays comfortably under maxDuration = 60 even
@@ -218,6 +241,15 @@ export interface BankLedgerReconcileHandlerDependencies {
     /** Writes links in bounded chunks, up to RECONCILE_MAX_CHUNKS_PER_INVOCATION per call (see the module comment); a per-link unique-index conflict is caught and reported as an exception, a whole-chunk failure is reported as a chunk error, and any links past the per-invocation cap are reported in `remaining` — none of these fail the whole run. */
     /** Links arrive enriched with the exact match-key snapshots the planner saw (src/lib/bank-reconcile-guard.ts); the real adapter re-verifies both rows under lock and refuses a stale plan without linking. */
     persistLinks(links: GuardedReconcileLink[], deadlineAt?: number): Promise<PersistedReconciliation>;
+
+    /**
+     * The qbTxnIds in the restatement conflict store, which the cross-source tier
+     * must never link (bank-source-refresh refuses a linked observation, so a
+     * link would block that conflict's repair). `null` means the store could not
+     * be read, and the tier is then skipped rather than run blind. Absent (tests)
+     * means no conflicts.
+     */
+    readRestatementConflictIds?(): Promise<string[] | null>;
 }
 
 function ambiguousForResponse(ambiguous: ReconcileAmbiguousGroup[]) {
@@ -278,7 +310,40 @@ export function createBankLedgerReconcileHandlers(dependencies: BankLedgerReconc
             dependencies.findCandidateBankLines(account, effective.since),
         ]);
 
-        const { links: proposed, ambiguous: allAmbiguous, pairedByOrder } = reconcileObservations(observations, bankLines);
+        const exact = reconcileObservations(observations, bankLines);
+        const { ambiguous: allAmbiguous, pairedByOrder } = exact;
+        // Tier 2, over only what the exact tier left untouched, never over a
+        // restatement conflict, and not at all when the conflict store is
+        // unreadable (the same refusal the mint makes).
+        const conflictIds = dependencies.readRestatementConflictIds ? await dependencies.readRestatementConflictIds() : [];
+        const conflicts = new Set(conflictIds ?? []);
+        const crossSource = conflictIds === null
+            ? { links: [], unresolved: [] }
+            : reconcileCrossSource(observations, bankLines, exact, conflicts);
+        const crossSourceSkipped = conflictIds === null ? "conflict-store-unreadable" : null;
+        const crossSourceExcludedForConflict = observations.filter(o => o.bankLineId === null && !!o.qbTxnId && conflicts.has(o.qbTxnId)).length;
+        const crossSourceUnresolvedObservationIds = crossSource.unresolved.flatMap(group => group.leftIds);
+        const proposed: Array<ReconcileLink & { basis?: "cross-source" }> = [...exact.links, ...crossSource.links];
+        // Logged, and deliberately NOT folded into `ambiguous`: rows with no
+        // corroborator (ACH, payroll, deposits) are this tier's normal residue,
+        // and counting them would withhold the pull's freshness stamp, and with
+        // it every owner's cards, for good.
+        if (crossSource.links.length > 0 || crossSource.unresolved.length > 0 || crossSourceSkipped) {
+            console.log("[bank-ledger/reconcile] cross-source tier", JSON.stringify({
+                proposed: crossSource.links.length,
+                unresolvedObservationIds: crossSourceUnresolvedObservationIds,
+                excludedForConflict: crossSourceExcludedForConflict,
+                skipped: crossSourceSkipped,
+            }));
+        }
+        if (crossSourceSkipped) console.error("[bank-ledger/reconcile] cross-source tier skipped: restatement conflict store unreadable");
+        const crossSourceReport = {
+            crossSource: crossSource.links,
+            crossSourceUnresolved: crossSource.unresolved,
+            crossSourceUnresolvedObservationIds,
+            crossSourceExcludedForConflict,
+            crossSourceSkipped,
+        };
         const ambiguous = allAmbiguous.filter(g => isInWindow(g, effective.window));
         const ambiguousStale = allAmbiguous.filter(g => !isInWindow(g, effective.window));
         if (proposed.length === 0) {
@@ -289,6 +354,8 @@ export function createBankLedgerReconcileHandlers(dependencies: BankLedgerReconc
                 ambiguous,
                 ambiguousStale,
                 pairedByOrder,
+                ...crossSourceReport,
+                crossSourceLinked: 0,
                 chunkErrors: [] as ReconcileChunkError[],
                 remaining: 0,
                 scannedSince: effective.since,
@@ -307,6 +374,7 @@ export function createBankLedgerReconcileHandlers(dependencies: BankLedgerReconc
             expectedBankLine: toExpectedSnapshot(bankLineById.get(link.bankLineId)),
         }));
         const result = await dependencies.persistLinks(enriched, deadlineAt);
+        const crossObservationIds = new Set<string>(crossSource.links.map(link => link.observationId));
         return {
             proposed: proposed.length,
             linked: result.linked.length,
@@ -314,6 +382,9 @@ export function createBankLedgerReconcileHandlers(dependencies: BankLedgerReconc
             ambiguous,
             ambiguousStale,
             pairedByOrder,
+            ...crossSourceReport,
+            // What actually PERSISTED of the tier's proposals (the guard can refuse some).
+            crossSourceLinked: result.linked.filter(id => crossObservationIds.has(id)).length,
             chunkErrors: result.chunkErrors,
             remaining: result.remaining,
             scannedSince: effective.since,
@@ -507,6 +578,7 @@ const handlers = createBankLedgerReconcileHandlers({
             bankLineId: r.bankLineId,
             // On a QBO_REGISTER row this IS the QuickBooks transaction id.
             qbTxnId: r.sourceLineId,
+            rawDescriptor: r.rawDescriptor,
         }));
     },
 
@@ -517,7 +589,7 @@ const handlers = createBankLedgerReconcileHandlers({
                 postedDate: { gte: new Date(`${since}T00:00:00Z`) },
                 observations: { none: { source: "QBO_REGISTER" } },
             },
-            select: { id: true, account: true, postedDate: true, amountCents: true, normalizedPayee: true, checkNumber: true },
+            select: { id: true, account: true, postedDate: true, amountCents: true, normalizedPayee: true, checkNumber: true, rawDescriptor: true, sourceOfRecord: true },
         });
         return rows.map(r => ({
             id: r.id,
@@ -526,11 +598,27 @@ const handlers = createBankLedgerReconcileHandlers({
             amountCents: r.amountCents,
             normalizedPayee: r.normalizedPayee,
             checkNumber: r.checkNumber,
+            rawDescriptor: r.rawDescriptor,
+            sourceOfRecord: r.sourceOfRecord,
         }));
     },
 
+    readRestatementConflictIds: async () => {
+        // The same record the pull's mint exclusion is built from. A row that
+        // exists but does not parse is NOT "no conflicts": null, and the
+        // cross-source tier is skipped.
+        try {
+            const row = await prisma.automationSetting.findUnique({ where: { key: BANK_PULL_CONFLICT_KEY } });
+            const parsed = parseBankPullConflicts(row?.value);
+            return parsed === null ? null : parsed.map(entry => entry.qbTxnId);
+        } catch (error) {
+            console.error("[bank-ledger/reconcile] conflict store read failed", error instanceof Error ? error.message : "UnknownError");
+            return null;
+        }
+    },
+
     persistLinks: async (links, deadlineAt) => {
-        return persistLinksInChunks(links, RECONCILE_CHUNK_SIZE, async (chunk, chunkIndex) => {
+        return persistLinksInChunks(links, reconcileChunkSize(links), async (chunk, chunkIndex) => {
             return prisma.$transaction(
                 tx => runReconcileChunk<Prisma.TransactionClient>(tx, chunk, chunkIndex, {
                     lockBankLineIdentity,

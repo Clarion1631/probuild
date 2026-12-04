@@ -151,6 +151,33 @@ test("card rails resolve to the right person", async t => {
     });
 });
 
+test("QuickBooks' glued card field still resolves the card", async t => {
+    // QuickBooks glues the next field onto the card number. `\b` after the four
+    // digits refused "C#6098DBT", so 148 QBO lines in a prod snapshot read as no
+    // card at all and nobody was ever asked for those receipts.
+    await t.test("C#6098DBT CRD is Richard", () => {
+        const v = resolveReceiptOwner("AMAZON MKTPL*5P8CX1MR2Amzn.combill WA C#6098DBT CRD XXXX XXXXXX XXXX1368-MISCELLANEOUS DEBIT");
+        assert.equal(v.owner, "Richard");
+        assert.equal(v.cardTail, "6098");
+    });
+    await t.test("C#8516POS CRE is CJ", () => {
+        const v = resolveReceiptOwner("LOWES #01632*VANCOUVER WA C#8516POS CRE XXXX XXXXXX XXXX3552-MISCELLANEOUS CREDIT");
+        assert.equal(v.owner, "CJ");
+        assert.equal(v.cardTail, "8516");
+    });
+    await t.test("the statement's own spacing resolves exactly as before", () => {
+        const v = resolveReceiptOwner("MISCELLANEOUS DEBIT AMAZON MKTPL*5P8CX1MR2 Amzn.com/bill WA C#6098 DBT CRD 2331 10/23/26 62841368");
+        assert.equal(v.owner, "Richard");
+        assert.equal(v.cardTail, "6098");
+    });
+    await t.test("a five-digit run is still not a card", () => {
+        // Unchanged: `(?!\d)` refuses it exactly as `\b` did.
+        const v = resolveReceiptOwner("SOMETHING C#60981 DBT CRD");
+        assert.equal(v.owner, "office");
+        assert.equal(v.cardTail, null);
+    });
+});
+
 test("summarizeReceiptWork buckets a realistic day", () => {
     const lines = [
         line("MISCELLANEOUS DEBIT FERGUSON HOME 800-638-8875  CA C#6098 DBT CRD 1101", -198423),

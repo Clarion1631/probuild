@@ -6,6 +6,7 @@ import {
     type BankLedgerReconcileHandlerDependencies,
     type PersistedReconciliation,
     type ReconcileExceptionResult,
+    reconcileChunkSize,
     runReconcileChunk,
 } from "../src/app/api/integrations/bank-ledger/reconcile/route";
 import type { ReconcileLink } from "../src/lib/bank-ledger";
@@ -212,6 +213,100 @@ test("bank-ledger reconcile: happy path", async t => {
         });
         await handlers.POST(makeRequest({ all: true }));
         assert.deepEqual(seenAccounts, [null, null]);
+    });
+});
+
+test("bank-ledger reconcile: the cross-source tier", async t => {
+    const QBO_CARD = "AMAZON MKTPL*5P8CX1MR2Amzn.combill WA C#6098DBT CRD XXXX XXXXXX XXXX1368-MISCELLANEOUS DEBIT";
+    const STMT_CARD = "MISCELLANEOUS DEBIT AMAZON MKTPL*5P8CX1MR2 Amzn.com/bill WA C#6098 DBT CRD 2331 10/23/26 62841368";
+    const observation = { id: "obs1", account: "WTB-0723", postedDate: "2026-10-26", amountCents: -13934, normalizedPayee: "QBO TEXT", checkNumber: null, bankLineId: null, qbTxnId: "7278", rawDescriptor: QBO_CARD };
+    const candidate = { id: "bl1", account: "WTB-0723", postedDate: "2026-10-26", amountCents: -13934, normalizedPayee: "STATEMENT TEXT", checkNumber: null, rawDescriptor: STMT_CARD, sourceOfRecord: "STATEMENT" };
+
+    await t.test("a pair only the auth tail proves is proposed, persisted with basis cross-source, and the response shape is unchanged", async () => {
+        const { handlers, persistLinksCalls } = makeHandlers({
+            findUnlinkedQboObservations: async () => [observation],
+            findCandidateBankLines: async () => [candidate],
+        });
+        const res = await handlers.POST(makeRequest({ all: true }));
+        assert.deepEqual(await res.json(), { ok: true, proposed: 1, linked: 1, exceptions: [], ambiguous: [], pairedByOrder: [], chunkErrors: [], remaining: 0 });
+        const guarded = persistLinksCalls[0][0] as GuardedReconcileLink;
+        assert.equal(guarded.basis, "cross-source");
+        assert.deepEqual(guarded.expectedObservation, { account: "WTB-0723", postedDate: "2026-10-26", amountCents: -13934, normalizedPayee: "QBO TEXT", checkNumber: null });
+    });
+
+    await t.test("what it cannot pair is reported OUTSIDE `ambiguous`, which gates the freshness stamp", async () => {
+        const second = { ...candidate, id: "bl2", rawDescriptor: STMT_CARD.replace("2331", "2332") };
+        const { handlers, persistLinksCalls } = makeHandlers({
+            findUnlinkedQboObservations: async () => [observation],
+            findCandidateBankLines: async () => [candidate, second],
+        });
+        const result = await handlers.runReconcile(null);
+        assert.equal(result.proposed, 0);
+        assert.deepEqual(result.ambiguous, []);
+        assert.deepEqual(result.crossSource, []);
+        assert.deepEqual(result.crossSourceUnresolved, [{ account: "WTB-0723", postedDate: "2026-10-26", amountCents: -13934, leftIds: ["obs1"], rightIds: ["bl1", "bl2"] }]);
+        assert.deepEqual(result.crossSourceUnresolvedObservationIds, ["obs1"]);
+        assert.equal(persistLinksCalls.length, 0);
+    });
+
+    await t.test("an observation in the restatement conflict store is never proposed, and is counted", async () => {
+        const { handlers, persistLinksCalls } = makeHandlers({
+            findUnlinkedQboObservations: async () => [observation],
+            findCandidateBankLines: async () => [candidate],
+            readRestatementConflictIds: async () => ["7278"],
+        });
+        const result = await handlers.runReconcile(null);
+        assert.equal(result.proposed, 0);
+        assert.equal(result.crossSourceExcludedForConflict, 1);
+        assert.equal(persistLinksCalls.length, 0);
+    });
+
+    await t.test("an unreadable conflict store skips the tier rather than running it blind; the exact tier still runs", async () => {
+        const exactObs = { id: "obsE", account: "WTB-0723", postedDate: "2026-07-16", amountCents: -100, normalizedPayee: "LOWES", checkNumber: null, bankLineId: null };
+        const exactLine = { id: "blE", account: "WTB-0723", postedDate: "2026-07-16", amountCents: -100, normalizedPayee: "LOWES", checkNumber: null };
+        const { handlers, persistLinksCalls } = makeHandlers({
+            findUnlinkedQboObservations: async () => [observation, exactObs],
+            findCandidateBankLines: async () => [candidate, exactLine],
+            readRestatementConflictIds: async () => null,
+        });
+        const result = await handlers.runReconcile(null);
+        assert.equal(result.crossSourceSkipped, "conflict-store-unreadable");
+        assert.deepEqual(result.crossSource, []);
+        assert.deepEqual(persistLinksCalls[0].map(l => l.observationId), ["obsE"]);
+    });
+
+    await t.test("a QBO-sourced candidate line is never a cross-source target", async () => {
+        const { handlers, persistLinksCalls } = makeHandlers({
+            findUnlinkedQboObservations: async () => [observation],
+            findCandidateBankLines: async () => [{ ...candidate, sourceOfRecord: "QBO" }],
+        });
+        assert.equal((await handlers.runReconcile(null)).proposed, 0);
+        assert.equal(persistLinksCalls.length, 0);
+    });
+
+    await t.test("persisted cross-source links are counted apart from proposed ones", async () => {
+        const { handlers } = makeHandlers({
+            findUnlinkedQboObservations: async () => [observation],
+            findCandidateBankLines: async () => [candidate],
+            persistLinks: async () => ({ linked: [], exceptions: [{ observationId: "obs1", bankLineId: "bl1", reason: "cross-source-not-unique" }], chunkErrors: [], remaining: 0 }),
+        });
+        const result = await handlers.runReconcile(null);
+        assert.equal(result.crossSource.length, 1);
+        assert.equal(result.crossSourceLinked, 0);
+    });
+});
+
+test("bank-ledger reconcile: chunk size", async t => {
+    await t.test("exact links keep the 200-link chunk; any cross-source link drops the call to 50", () => {
+        assert.equal(reconcileChunkSize([{}, {}]), 200);
+        assert.equal(reconcileChunkSize([{}, { basis: "cross-source" }]), 50);
+        assert.equal(reconcileChunkSize([]), 200);
+    });
+    await t.test("189 cross-source links at 50 per chunk and 2 chunks per run: 100 persist, 89 carry over in `remaining`", async () => {
+        const links = Array.from({ length: 189 }, (_, i) => ({ observationId: `o${i}`, bankLineId: `b${i}`, basis: "cross-source" as const }));
+        const result = await persistLinksInChunks(links, reconcileChunkSize(links), async chunk => ({ linked: chunk.map(l => l.observationId), exceptions: [] }), 2);
+        assert.equal(result.linked.length, 100);
+        assert.equal(result.remaining, 89);
     });
 });
 

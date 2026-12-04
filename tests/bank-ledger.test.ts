@@ -8,6 +8,8 @@ import {
     isValidCalendarDate,
     isSafeCents,
     reconcileObservations,
+    reconcileCrossSource,
+    crossSourceEvidence,
     validateStatementSemantics,
     validateRefundEventSigns,
     INT4_MIN,
@@ -343,6 +345,172 @@ test("reconcileObservations", async t => {
         const observations = [{ id: "obs1", account: "WTB-0723", postedDate: "2026-07-16", amountCents: -7400, normalizedPayee: "", checkNumber: null, bankLineId: null }];
         const bankLines = [{ id: "bl1", account: "WTB-0723", postedDate: "2026-07-16", amountCents: -7400, normalizedPayee: "SOMETHING", checkNumber: null }];
         assert.deepEqual(reconcileObservations(observations, bankLines), { links: [], ambiguous: [], pairedByOrder: [] });
+    });
+});
+
+// ── Cross-source tier ──────────────────────────────────────────────────────
+//
+// REAL-SHAPED descriptors, copied from a prod snapshot: the QuickBooks memo and
+// the statement line for the same transaction on the same day for the same
+// amount. The exact key never matches them, which is the whole problem.
+
+const QBO_CARD = "AMAZON MKTPL*5P8CX1MR2Amzn.combill WA C#6098DBT CRD XXXX XXXXXX XXXX1368-MISCELLANEOUS DEBIT";
+const STMT_CARD = "MISCELLANEOUS DEBIT AMAZON MKTPL*5P8CX1MR2 Amzn.com/bill WA C#6098 DBT CRD 2331 10/23/26 62841368";
+
+function qboObs(id: string, raw: string, over: Partial<{ postedDate: string; amountCents: number; checkNumber: string | null; bankLineId: string | null }> = {}) {
+    return { id, account: "WTB-0723", postedDate: "2026-10-26", amountCents: -13_934, normalizedPayee: normalizePayee(raw), checkNumber: null, bankLineId: null, qbTxnId: id, rawDescriptor: raw, ...over };
+}
+function stmtLine(id: string, raw: string, over: Partial<{ postedDate: string; amountCents: number; checkNumber: string | null; sourceOfRecord: string }> = {}) {
+    return { id, account: "WTB-0723", postedDate: "2026-10-26", amountCents: -13_934, normalizedPayee: normalizePayee(raw), checkNumber: null, rawDescriptor: raw, sourceOfRecord: "STATEMENT", ...over };
+}
+function crossLinks(observations: ReturnType<typeof qboObs>[], lines: ReturnType<typeof stmtLine>[], exclude?: ReadonlySet<string>) {
+    return reconcileCrossSource(observations, lines, reconcileObservations(observations, lines), exclude);
+}
+
+test("crossSourceEvidence reads the auth tail and card from both formats", async t => {
+    await t.test("QuickBooks masked DBT CRD and the statement agree", () => {
+        assert.deepEqual(crossSourceEvidence({ rawDescriptor: QBO_CARD, checkNumber: null }, "QBO"), { checkNumber: null, authTail: "1368", cardTail: "6098" });
+        assert.deepEqual(crossSourceEvidence({ rawDescriptor: STMT_CARD, checkNumber: null }, "STATEMENT"), { checkNumber: null, authTail: "1368", cardTail: "6098" });
+    });
+    await t.test("POS DEB glued on both ends of the QuickBooks field", () => {
+        const qbo = "FLOOR AND DECOR 386FLOOR AND DECOR 38POS DEB XXXX XXXXXX XXXX9392VANCOUVER WA C#6098-MISCELLANEOUS DEBIT";
+        const stmt = "MISCELLANEOUS DEBIT FLOOR AND DECOR 386 FLOOR AND DECOR 38 POS DEB 1036 10/08/26 00489392 VANCOUVER WA C#6098";
+        assert.equal(crossSourceEvidence({ rawDescriptor: qbo, checkNumber: null }, "QBO").authTail, "9392");
+        assert.equal(crossSourceEvidence({ rawDescriptor: stmt, checkNumber: null }, "STATEMENT").authTail, "9392");
+    });
+    await t.test("an alphanumeric auth QuickBooks did not mask", () => {
+        const qbo = "AMAZON.COM*TW4K31GU3AMAZON.COMPOS DEB 0821 101326 00S6YIPSSEATTLE WA C#6098-MISCELLANEOUS DEBIT";
+        const stmt = "MISCELLANEOUS DEBIT AMAZON.COM*TW4K31GU3 AMAZON.COM POS DEB 0821 10/13/26 00S6YIPS SEATTLE WA C#6098";
+        assert.equal(crossSourceEvidence({ rawDescriptor: qbo, checkNumber: null }, "QBO").authTail, "YIPS");
+        assert.equal(crossSourceEvidence({ rawDescriptor: stmt, checkNumber: null }, "STATEMENT").authTail, "YIPS");
+    });
+    await t.test("the foreign-transaction fee rail (Int Fee) has the same shape", () => {
+        const qbo = "Hetzner OnlineInt Fee XXXX XXXXXX XXXX7227www.hetzner.c00 C# 4297-MISCELLANEOUS FEES";
+        const stmt = "MISCELLANEOUS FEES Hetzner Online Int Fee 0812 10/20/26 70677227 www.hetzner.c00 C# 4297";
+        assert.deepEqual(crossSourceEvidence({ rawDescriptor: qbo, checkNumber: null }, "QBO"), { checkNumber: null, authTail: "7227", cardTail: "4297" });
+        assert.deepEqual(crossSourceEvidence({ rawDescriptor: stmt, checkNumber: null }, "STATEMENT"), { checkNumber: null, authTail: "7227", cardTail: "4297" });
+    });
+    await t.test("a descriptor with no card rail has no auth tail; a blank check number is no check number", () => {
+        assert.deepEqual(crossSourceEvidence({ rawDescriptor: "SPACE AGE #202 - 1693", checkNumber: "  " }, "QBO"), { checkNumber: null, authTail: null, cardTail: null });
+        assert.equal(crossSourceEvidence({ rawDescriptor: "CHECK-CHECK PAID", checkNumber: " 1036 " }, "QBO").checkNumber, "1036");
+    });
+    await t.test("a FULLY masked QuickBooks token is no evidence (it used to read as tail \"XXXX\")", () => {
+        assert.equal(crossSourceEvidence({ rawDescriptor: "LOWES C#6098DBT CRD XXXX XXXXXX XXXXXXXX-MISCELLANEOUS DEBIT", checkNumber: null }, "QBO").authTail, null);
+    });
+    await t.test("an OVERLONG masked token is no evidence", () => {
+        assert.equal(crossSourceEvidence({ rawDescriptor: "LOWES C#6098DBT CRD XXXX XXXXXX XXXX12345-MISCELLANEOUS DEBIT", checkNumber: null }, "QBO").authTail, null);
+        assert.equal(crossSourceEvidence({ rawDescriptor: "LOWES C#6098 DBT CRD 2331 10/23/26 628413689", checkNumber: null }, "STATEMENT").authTail, null);
+    });
+    await t.test("BY SOURCE: each side is read only with its own format", () => {
+        // A statement-shaped descriptor read as QuickBooks yields nothing, and the
+        // reverse too, so two statement-shaped rows can never corroborate.
+        assert.equal(crossSourceEvidence({ rawDescriptor: STMT_CARD, checkNumber: null }, "QBO").authTail, null);
+        assert.equal(crossSourceEvidence({ rawDescriptor: QBO_CARD, checkNumber: null }, "STATEMENT").authTail, null);
+        // (A different payee, so the exact tier does not link them first.)
+        assert.deepEqual(crossLinks([{ ...qboObs("q", STMT_CARD), normalizedPayee: "OTHER" }], [stmtLine("l", STMT_CARD)]).links, [], "a QBO row carrying statement text does not link");
+    });
+    await t.test("the stored payee keys are NOT changed by this tier", () => {
+        // Option (a) would have rewritten these; the tier exists so it doesn't.
+        assert.notEqual(normalizePayee(QBO_CARD), normalizePayee(STMT_CARD));
+        assert.equal(normalizePayee(STMT_CARD), "MISCELLANEOUS DEBIT AMAZON MKTPL 5P8CX1MR2 AMZN.COM/BILL WA");
+    });
+});
+
+test("reconcileCrossSource", async t => {
+    await t.test("links a reformatted card row by its auth tail, marked as cross-source", () => {
+        const observations = [qboObs("7278", QBO_CARD)];
+        const lines = [stmtLine("bl-stmt", STMT_CARD)];
+        assert.deepEqual(reconcileObservations(observations, lines).links, [], "the exact key cannot see it");
+        assert.deepEqual(crossLinks(observations, lines), {
+            links: [{ observationId: "7278", bankLineId: "bl-stmt", basis: "cross-source", evidence: "card-auth" }],
+            unresolved: [],
+        });
+    });
+
+    await t.test("links a check by its number", () => {
+        const observations = [qboObs("7449", "CHECK-CHECK PAID", { amountCents: -340_000, checkNumber: "1036" })];
+        const lines = [stmtLine("bl-chk", "CHECK PAID CHECK", { amountCents: -340_000, checkNumber: "1036" })];
+        assert.deepEqual(crossLinks(observations, lines).links, [{ observationId: "7449", bankLineId: "bl-chk", basis: "cross-source", evidence: "check-number" }]);
+    });
+
+    await t.test("same date and amount but a DIFFERENT auth tail never links", () => {
+        const other = STMT_CARD.replace("62841368", "62849999");
+        const result = crossLinks([qboObs("7278", QBO_CARD)], [stmtLine("bl-stmt", other)]);
+        assert.deepEqual(result, { links: [], unresolved: [] });
+    });
+
+    await t.test("an equal auth tail on a DIFFERENT card never links", () => {
+        const otherCard = STMT_CARD.replace("C#6098", "C#8516");
+        assert.deepEqual(crossLinks([qboObs("7278", QBO_CARD)], [stmtLine("bl-stmt", otherCard)]).links, []);
+    });
+
+    await t.test("different check numbers never link, even on the same date and amount", () => {
+        const result = crossLinks(
+            [qboObs("o", "CHECK-CHECK PAID", { checkNumber: "1036" })],
+            [stmtLine("l", "CHECK PAID CHECK", { checkNumber: "1037" })],
+        );
+        assert.deepEqual(result.links, []);
+    });
+
+    await t.test("the date must be the same day: a tail match a day apart is not linked", () => {
+        assert.deepEqual(crossLinks([qboObs("7278", QBO_CARD)], [stmtLine("bl-stmt", STMT_CARD, { postedDate: "2026-10-27" })]).links, []);
+    });
+
+    await t.test("three same-key purchases the same day pair one-to-one by tail, never by order", () => {
+        // 24 HR FOOD MART, 2026-10-13, three $50.00 swipes: identical on every
+        // field the exact key reads, told apart only by the auth number.
+        const q = (tail: string) => `24 HR FOOD MART24 HR FOOD MARTPOS DEB XXXX XXXXXX XXXX${tail}VANCOUVER WA C#6098-MISCELLANEOUS DEBIT`;
+        const s = (auth: string) => `MISCELLANEOUS DEBIT 24 HR FOOD MART 24 HR FOOD MART POS DEB 1105 10/11/26 ${auth} VANCOUVER WA C#6098`;
+        const observations = [qboObs("7358", q("3728")), qboObs("7356", q("0021")), qboObs("7357", q("2799"))].map(o => ({ ...o, amountCents: -5000 }));
+        const lines = [stmtLine("a", s("00842799")), stmtLine("b", s("00443728")), stmtLine("c", s("00040021"))].map(l => ({ ...l, amountCents: -5000 }));
+        const expected = [
+            { observationId: "7356", bankLineId: "c", basis: "cross-source", evidence: "card-auth" },
+            { observationId: "7357", bankLineId: "a", basis: "cross-source", evidence: "card-auth" },
+            { observationId: "7358", bankLineId: "b", basis: "cross-source", evidence: "card-auth" },
+        ];
+        assert.deepEqual(crossLinks(observations, lines).links, expected);
+        assert.deepEqual(crossLinks([...observations].reverse(), [...lines].reverse()).links, expected, "input order changes nothing");
+    });
+
+    await t.test("a tail two lines share is not unique: nothing links, the group is reported", () => {
+        const twin = STMT_CARD.replace("2331", "2332");
+        const result = crossLinks([qboObs("7278", QBO_CARD)], [stmtLine("l1", STMT_CARD), stmtLine("l2", twin)]);
+        assert.deepEqual(result.links, []);
+        assert.deepEqual(result.unresolved, [{ account: "WTB-0723", postedDate: "2026-10-26", amountCents: -13_934, leftIds: ["7278"], rightIds: ["l1", "l2"] }]);
+    });
+
+    await t.test("rows the exact tier reported ambiguous are never settled here", () => {
+        // obs "x" and both lines share an exact key (1:2, ambiguous); a tail
+        // that corroborates one of them must not quietly settle that human call.
+        const exactPayee = "SAME PAYEE";
+        const observations = [{ ...qboObs("x", QBO_CARD), normalizedPayee: exactPayee }];
+        const lines = [{ ...stmtLine("l1", STMT_CARD), normalizedPayee: exactPayee }, { ...stmtLine("l2", "OTHER"), normalizedPayee: exactPayee }];
+        const exact = reconcileObservations(observations, lines);
+        assert.equal(exact.ambiguous.length, 1);
+        assert.deepEqual(reconcileCrossSource(observations, lines, exact), { links: [], unresolved: [] });
+    });
+
+    await t.test("idempotent: a linked observation, or a line already claimed, yields nothing on the rerun", () => {
+        assert.deepEqual(crossLinks([qboObs("7278", QBO_CARD, { bankLineId: "bl-stmt" })], [stmtLine("bl-stmt", STMT_CARD)]).links, []);
+        assert.deepEqual(crossLinks([qboObs("7278", QBO_CARD)], []).links, [], "the route never offers a claimed line as a candidate");
+    });
+
+    await t.test("an empty payee is still not an identity", () => {
+        const observations = [{ ...qboObs("7278", QBO_CARD), normalizedPayee: "" }];
+        assert.deepEqual(crossLinks(observations, [stmtLine("bl-stmt", STMT_CARD)]).links, []);
+    });
+
+    await t.test("only STATEMENT-sourced lines are candidates; a missing source fails closed", () => {
+        assert.deepEqual(crossLinks([qboObs("7278", QBO_CARD)], [stmtLine("bl-qbo", STMT_CARD, { sourceOfRecord: "QBO" })]).links, []);
+        const unsourced = { ...stmtLine("bl-x", STMT_CARD), sourceOfRecord: undefined };
+        assert.deepEqual(reconcileCrossSource([qboObs("7278", QBO_CARD)], [unsourced], { links: [], ambiguous: [], pairedByOrder: [] }).links, []);
+    });
+
+    await t.test("a restatement conflict is never linked by this tier", () => {
+        const conflicts = new Set(["7278"]);
+        assert.deepEqual(crossLinks([qboObs("7278", QBO_CARD)], [stmtLine("bl-stmt", STMT_CARD)], conflicts).links, []);
+        // The same observation id outside the set still links (control).
+        assert.equal(crossLinks([qboObs("7278", QBO_CARD)], [stmtLine("bl-stmt", STMT_CARD)], new Set(["9999"])).links.length, 1);
     });
 });
 

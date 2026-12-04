@@ -6,9 +6,11 @@ import { dirname, join } from "node:path";
 import { registerRowToIngestLine } from "../src/lib/bank-register-pull";
 import {
     BANK_LINE_IDENTITY_LOCK,
+    POSSIBLE_TWIN_DAYS,
     QBO_MINT_MIN_AGE_DAYS,
     bankLineIdentityPayee,
     bankLineIdentityKey,
+    parseMintFloor,
     planQboMint,
     planStatementAdoption,
     type ExistingBankLine,
@@ -100,12 +102,11 @@ test("a near-miss existing line does NOT suppress the mint", async t => {
     await t.test("different amount", () => {
         assert.equal(planQboMint([obs()], [existing({ amountCents: -12_346 })], NOW).mint.length, 1);
     });
-    await t.test("different date", () => {
-        assert.equal(planQboMint([obs()], [existing({ postedDate: "2026-08-15" })], NOW).mint.length, 1);
-    });
-    await t.test("different payee", () => {
-        assert.equal(planQboMint([obs()], [existing({ normalizedPayee: "HOME DEPOT" })], NOW).mint.length, 1);
-    });
+    // "different date" and "different payee" used to live here and asserted a
+    // MINT. With nothing else to tell the rows apart, that is exactly the shape
+    // of every twin in the prod dry run (QuickBooks rewrites the payee and
+    // sometimes posts a day or two off), so those two inputs now HOLD — see
+    // "POSSIBLE TWIN" below. Date and payee still never LINK anything.
     await t.test("different check number", () => {
         assert.equal(planQboMint([obs({ checkNumber: "1027" })], [existing({ checkNumber: "1028" })], NOW).mint.length, 1);
     });
@@ -495,4 +496,253 @@ test("both write paths derive identity from the RAW descriptor, not a stored col
         const source = readFileSync(join(repoRoot, file), "utf8");
         assert.match(source, /bankLineIdentityPayee\(/, `${file} must use the shared identity function`);
     }
+});
+
+// ── Cross-source tier, possible-twin hold, mint floor ───────────────────────
+//
+// Real-shaped text from a prod snapshot: QuickBooks' copy of a card swipe and
+// the statement's, for one transaction. Their payee keys never agree.
+
+const QBO_CARD = "AMAZON MKTPL*5P8CX1MR2Amzn.combill WA C#6098DBT CRD XXXX XXXXXX XXXX1368-MISCELLANEOUS DEBIT";
+const STMT_CARD = "MISCELLANEOUS DEBIT AMAZON MKTPL*5P8CX1MR2 Amzn.com/bill WA C#6098 DBT CRD 2331 08/14/26 62841368";
+const cardObs = (over: Partial<MintCandidateObservation> = {}) =>
+    obs({ rawDescriptor: QBO_CARD, normalizedPayee: bankLineIdentityPayee({ memo: QBO_CARD }), ...over });
+const cardLine = (over: Partial<ExistingBankLine> = {}) =>
+    existing({ rawDescriptor: STMT_CARD, normalizedPayee: bankLineIdentityPayee({ memo: STMT_CARD }), ...over });
+const cardStmt = (over: Partial<StatementLineForAdoption> = {}) =>
+    stmt({ rawDescriptor: STMT_CARD, normalizedPayee: bankLineIdentityPayee({ memo: STMT_CARD }), ...over });
+
+test("CROSS-SOURCE: a reformatted QBO row finds its statement line instead of minting beside it", () => {
+    assert.notEqual(cardObs().normalizedPayee, cardLine().normalizedPayee, "the exact key cannot see it");
+    const plan = planQboMint([cardObs()], [cardLine()], NOW);
+    assert.equal(plan.mint.length, 0);
+    assert.equal(plan.skipped.crossSourceLineExists, 1);
+    assert.equal(plan.skipped.statementLineExists, 0);
+    assert.deepEqual(plan.possibleTwins, []);
+});
+
+test("CROSS-SOURCE CONVERGENCE: QBO first and statement first both end on one line; reruns change nothing", () => {
+    // Order A — QBO first: nothing to find, it mints; the statement ADOPTS that line.
+    assert.equal(planQboMint([cardObs()], [], NOW).mint.length, 1);
+    const qboLine = existing({ id: "bl-qbo", qbTxnId: "7278", sourceOfRecord: "QBO", rawDescriptor: QBO_CARD, normalizedPayee: cardObs().normalizedPayee });
+    const adoptA = planStatementAdoption([cardStmt()], [qboLine], ACCOUNT);
+    assert.deepEqual([...adoptA.adopt.entries()], [[0, "bl-qbo"]]);
+    assert.deepEqual(adoptA.mint, []);
+    // Rerun after A: the adopted line now carries the statement's text and source.
+    const adopted = cardLine({ id: "bl-qbo", sourceOfRecord: "STATEMENT" });
+    assert.equal(planQboMint([cardObs({ bankLineId: "bl-qbo" })], [adopted], NOW).mint.length, 0);
+    assert.equal(planStatementAdoption([cardStmt()], [adopted], ACCOUNT).adopt.size, 0);
+
+    // Order B — statement first: the statement mints; the QBO pass finds it.
+    assert.deepEqual(planStatementAdoption([cardStmt()], [], ACCOUNT).mint, [0]);
+    assert.equal(planQboMint([cardObs()], [cardLine({ id: "bl-stmt" })], NOW).mint.length, 0);
+    // And once reconcile has linked it, the rerun is a no-op.
+    const rerun = planQboMint([cardObs({ bankLineId: "bl-stmt" })], [cardLine({ id: "bl-stmt" })], NOW);
+    assert.equal(rerun.mint.length, 0);
+    assert.equal(rerun.skipped.alreadyLinked, 1);
+});
+
+test("CROSS-SOURCE: two same-day purchases with different auth numbers stay TWO lines", () => {
+    const other = QBO_CARD.replace("XXXX1368", "XXXX5555");
+    const plan = planQboMint(
+        [cardObs({ id: "a" }), cardObs({ id: "b", rawDescriptor: other, normalizedPayee: bankLineIdentityPayee({ memo: other }) })],
+        [cardLine()],
+        NOW,
+    );
+    assert.equal(plan.skipped.crossSourceLineExists, 1);
+    assert.deepEqual(plan.mint.map(o => o.id), ["b"], "its tail contradicts the only line, which is taken anyway");
+});
+
+test("POSSIBLE TWIN: an unclaimed statement line of the same amount nearby, with nothing to tell them apart, HOLDS the mint", async t => {
+    await t.test("different date within the window (was: mints)", () => {
+        const plan = planQboMint([obs()], [existing({ postedDate: "2026-08-15" })], NOW);
+        assert.equal(plan.mint.length, 0);
+        assert.equal(plan.skipped.possibleTwin, 1);
+        assert.deepEqual(plan.possibleTwins, [{ observationId: "obs-1", bankLineIds: ["bl-1"] }]);
+    });
+    await t.test("different payee, same date (was: mints)", () => {
+        const plan = planQboMint([obs()], [existing({ normalizedPayee: "HOME DEPOT" })], NOW);
+        assert.equal(plan.mint.length, 0);
+        assert.equal(plan.skipped.possibleTwin, 1);
+    });
+    await t.test("the real payroll shape: QuickBooks' own text, two days before the bank's ACH", () => {
+        const plan = planQboMint(
+            [obs({ rawDescriptor: "Debit tax", normalizedPayee: "DEBIT TAX", postedDate: "2026-08-14", amountCents: -303_623 })],
+            [existing({
+                postedDate: "2026-08-16", amountCents: -303_623,
+                rawDescriptor: "PREAUTHORIZED ACH DEBIT TAX 859938 GUSTO Golden Touch Remodelin 6seml7bnbbs CCD",
+                normalizedPayee: "PREAUTHORIZED ACH DEBIT TAX GUSTO GOLDEN TOUCH REMODELIN 6SEML7BNBBS",
+            })],
+            NOW,
+        );
+        assert.equal(plan.mint.length, 0);
+        assert.equal(plan.skipped.possibleTwin, 1);
+    });
+    await t.test(`${POSSIBLE_TWIN_DAYS} days apart still holds; one day more mints`, () => {
+        assert.equal(planQboMint([obs()], [existing({ postedDate: "2026-08-13" })], NOW).skipped.possibleTwin, 1);
+        assert.equal(planQboMint([obs()], [existing({ postedDate: "2026-08-12" })], NOW).mint.length, 1);
+    });
+    await t.test("a statement line a linked observation already holds is not a twin: the second charge mints", () => {
+        const plan = planQboMint([obs({ id: "linked", bankLineId: "bl-1" }), obs({ id: "new", postedDate: "2026-08-15" })], [existing()], NOW);
+        assert.deepEqual(plan.mint.map(o => o.id), ["new"]);
+    });
+    await t.test("an unclaimed QBO-sourced line does not hold: only the statement's word does", () => {
+        assert.equal(planQboMint([obs()], [existing({ postedDate: "2026-08-15", sourceOfRecord: "QBO" })], NOW).mint.length, 1);
+    });
+});
+
+test("POSSIBLE TWIN: evidence that the rows DIFFER lets the mint through", async t => {
+    await t.test("a different auth tail", () => {
+        const plan = planQboMint([cardObs()], [cardLine({ rawDescriptor: STMT_CARD.replace("62841368", "62849999") })], NOW);
+        assert.equal(plan.mint.length, 1);
+        assert.equal(plan.skipped.possibleTwin, 0);
+    });
+    await t.test("a different card", () => {
+        const plan = planQboMint([cardObs()], [cardLine({ postedDate: "2026-08-15", rawDescriptor: STMT_CARD.replace("C#6098", "C#8516") })], NOW);
+        assert.equal(plan.mint.length, 1);
+    });
+    await t.test("a different check number", () => {
+        assert.equal(planQboMint([obs({ checkNumber: "1027" })], [existing({ checkNumber: "1028", postedDate: "2026-08-15" })], NOW).mint.length, 1);
+    });
+});
+
+test("POSSIBLE TWIN: a row the cross-source rule ties to a line another observation took by exact key is held, never minted", () => {
+    const line = cardLine();
+    const plan = planQboMint(
+        [obs({ id: "exact", rawDescriptor: "keyed by hand", normalizedPayee: line.normalizedPayee }), cardObs({ id: "card" })],
+        [line],
+        NOW,
+    );
+    assert.equal(plan.skipped.statementLineExists, 1);
+    assert.equal(plan.skipped.possibleTwin, 1);
+    assert.deepEqual(plan.mint, []);
+});
+
+test("CLAIMS ARE BY LINE ID: a line linked across sources is not offered to a second observation that shares its key", () => {
+    // Counting claims by KEY left bl-1 looking free (its linked observation has a
+    // different key), so "y" was told "covered" by a line reconcile could never
+    // link it to — skipped forever, never minted, never linked.
+    const line = cardLine();
+    const plan = planQboMint([cardObs({ id: "x", bankLineId: "bl-1" }), obs({ id: "y", normalizedPayee: line.normalizedPayee })], [line], NOW);
+    assert.equal(plan.skipped.statementLineExists, 0);
+    assert.deepEqual(plan.mint.map(o => o.id), ["y"]);
+});
+
+test("MINT FLOOR: nothing dated before it mints; unset is the old behavior", () => {
+    const before = obs({ id: "before", postedDate: "2026-08-04" });
+    const on = obs({ id: "on", postedDate: "2026-08-05", amountCents: -1 });
+    const floored = planQboMint([before, on], [], NOW, { floor: "2026-08-05" });
+    assert.deepEqual(floored.mint.map(o => o.id), ["on"]);
+    assert.equal(floored.skipped.belowFloor, 1);
+    assert.deepEqual(planQboMint([before, on], [], NOW).mint.map(o => o.id), ["before", "on"]);
+    assert.deepEqual(planQboMint([before, on], [], NOW, { floor: null }).mint.map(o => o.id), ["before", "on"]);
+});
+
+test("parseMintFloor: ONLY unset is no floor; a real date is a floor; anything else, blank included, is refused", () => {
+    assert.deepEqual(parseMintFloor(undefined), { ok: true, floor: null });
+    assert.deepEqual(parseMintFloor("2026-11-05"), { ok: true, floor: "2026-11-05" });
+    assert.deepEqual(parseMintFloor(" 2026-11-05 "), { ok: true, floor: "2026-11-05" });
+    for (const bad of ["", "  ", "2026-02-30", "11/05/2026", "2026-11-5", "yesterday"]) assert.equal(parseMintFloor(bad).ok, false, JSON.stringify(bad));
+});
+
+test("an invalid floor SKIPS THE MINT on the record and loudly, without failing the pull or its stamp", () => {
+    const cron = readFileSync(join(repoRoot, "src/app/api/cron/bank-register-pull/route.ts"), "utf8");
+    assert.match(cron, /parseMintFloor\(process\.env\[BANK_LINE_MINT_FLOOR_ENV\]\)/);
+    // A recorded reason and complete: true (the stamp is not withheld for it) — no throw.
+    assert.match(cron, /if \(!floorSetting\.ok\) \{\s*console\.error\([^)]*mint skipped`\);\s*return \{ minted: 0, skipped: \{ invalidMintFloor: 1 \}, complete: true,/);
+    assert.doesNotMatch(cron, /if \(!floorSetting\.ok\) \{\s*throw/);
+    // A valid floor reaches the planner.
+    assert.match(cron, /mintBatches\(account, floorSetting\.floor,/);
+    assert.match(cron, /new Date\(\),\s*\{ floor \},\s*\);/);
+});
+
+test("the mint reads free statement lines from POSSIBLE_TWIN_DAYS before its window, so the hold works on the window's first days", () => {
+    const cron = readFileSync(join(repoRoot, "src/app/api/cron/bank-register-pull/route.ts"), "utf8");
+    assert.match(cron, /const holdSince = new Date\(since\.getTime\(\) - POSSIBLE_TWIN_DAYS \* 86_400_000\);/);
+    assert.match(cron, /\{ postedDate: \{ gte: holdSince, lt: since \}, sourceOfRecord: "STATEMENT", observations: \{ none: \{ source: "QBO_REGISTER" \} \} \}/);
+    // And the planner holds on a line just before the window (3 days before an observation on the window's first day).
+    const plan = planQboMint([obs({ postedDate: "2026-08-10" })], [existing({ postedDate: "2026-08-07" })], NOW);
+    assert.equal(plan.skipped.possibleTwin, 1);
+});
+
+test("the cron's logged summary carries the cross-source counts and the held and unresolved observation ids", () => {
+    const cron = readFileSync(join(repoRoot, "src/app/api/cron/bank-register-pull/route.ts"), "utf8");
+    for (const field of ["crossSourceProposed", "crossSourceLinked", "crossSourceUnresolvedObservationIds", "crossSourceExcludedForConflict", "crossSourceSkipped"]) {
+        assert.match(cron, new RegExp(`${field}: result\\.`), field);
+    }
+    assert.match(cron, /possibleTwinObservationIds: \[\.\.\.possibleTwinObservationIds\]/);
+});
+
+test("ORDER-INDEPENDENT exact pass: two observations on one line's key, one corroborated, end the same in either order", () => {
+    // A carries the line's auth tail, B a different one; both share the line's exact key.
+    const key = cardLine().normalizedPayee;
+    const a = cardObs({ id: "a", qbTxnId: "200", normalizedPayee: key });
+    const otherRaw = QBO_CARD.replace("XXXX1368", "XXXX5555");
+    const b = cardObs({ id: "b", qbTxnId: "100", rawDescriptor: otherRaw, normalizedPayee: key });
+    const line = cardLine();
+    const ab = planQboMint([a, b], [line], NOW);
+    const ba = planQboMint([b, a], [line], NOW);
+    assert.deepEqual(ab.skipped, ba.skipped);
+    assert.deepEqual(ab.mint.map(o => o.id), ["b"], "the corroborated claim wins the line; the other is a second charge");
+    assert.deepEqual(ba.mint.map(o => o.id), ["b"]);
+    assert.deepEqual(ab.possibleTwins, ba.possibleTwins);
+});
+
+test("ORDER-INDEPENDENT exact pass: with nothing corroborated, qbTxnId decides, not input order", () => {
+    const a = obs({ id: "a", qbTxnId: "200" });
+    const b = obs({ id: "b", qbTxnId: "100" });
+    assert.deepEqual(planQboMint([a, b], [existing()], NOW).mint.map(o => o.id), ["a"]);
+    assert.deepEqual(planQboMint([b, a], [existing()], NOW).mint.map(o => o.id), ["a"]);
+});
+
+test("CROSS-SOURCE in the mint pairs with STATEMENT lines only", () => {
+    const plan = planQboMint([cardObs()], [cardLine({ sourceOfRecord: "QBO" })], NOW);
+    assert.equal(plan.skipped.crossSourceLineExists, 0);
+    assert.equal(plan.mint.length, 1);
+});
+
+test("ADOPTION tier 2 leaves rows of an identity the exact tier marked ambiguous alone", () => {
+    const keyed = existing({ id: "bl-k", sourceOfRecord: "QBO" });
+    const card = existing({ id: "bl-card", sourceOfRecord: "QBO", rawDescriptor: QBO_CARD, normalizedPayee: cardObs().normalizedPayee });
+    // Two statement lines on one exact key against one QBO line on it: the
+    // second is the exact tier's ambiguity, and its auth tail must not settle it.
+    const plan = planStatementAdoption([stmt({ sequence: 0 }), stmt({ sequence: 1, rawDescriptor: STMT_CARD })], [keyed, card], ACCOUNT);
+    assert.equal(plan.ambiguous.length, 1);
+    assert.deepEqual([...plan.adopt.entries()], [[0, "bl-k"]]);
+    assert.deepEqual(plan.mint, [1]);
+    // Control: outside an ambiguous identity the same tail does adopt.
+    const control = planStatementAdoption([cardStmt({ sequence: 1 })], [card], ACCOUNT);
+    assert.deepEqual([...control.adopt.entries()], [[1, "bl-card"]]);
+});
+
+test("ADOPTION tier 2 parses each side with its own format", () => {
+    // A QBO-sourced line whose stored text is statement-shaped is not read as QuickBooks evidence.
+    const statementShaped = existing({ id: "bl-qbo", sourceOfRecord: "QBO", rawDescriptor: STMT_CARD, normalizedPayee: "SOMETHING ELSE" });
+    assert.equal(planStatementAdoption([cardStmt()], [statementShaped], ACCOUNT).adopt.size, 0);
+});
+
+test("ADOPTION: two statement lines sharing one tail against one QBO line: nothing adopts, both mint, the QBO line is named", () => {
+    const qboLine = existing({ id: "bl-qbo", sourceOfRecord: "QBO", rawDescriptor: QBO_CARD, normalizedPayee: cardObs().normalizedPayee });
+    const plan = planStatementAdoption([cardStmt({ sequence: 0 }), cardStmt({ sequence: 1, rawDescriptor: STMT_CARD.replace("2331", "2332") })], [qboLine], ACCOUNT);
+    assert.equal(plan.adopt.size, 0);
+    assert.deepEqual(plan.mint, [0, 1]);
+    assert.deepEqual(plan.possibleTwins, [{ sequence: 0, bankLineIds: ["bl-qbo"] }, { sequence: 1, bankLineIds: ["bl-qbo"] }]);
+});
+
+test("ADOPTION: an ACH line QuickBooks posted two days early still mints, and names its likely QBO twin", () => {
+    const qboLine = existing({ id: "bl-qbo", sourceOfRecord: "QBO", postedDate: "2026-08-14", rawDescriptor: "Debit tax", normalizedPayee: "DEBIT TAX" });
+    const plan = planStatementAdoption(
+        [stmt({ rawDescriptor: "PREAUTHORIZED ACH DEBIT TAX 859938 GUSTO Golden Touch Remodelin 6seml7bnbbs CCD", normalizedPayee: "PREAUTHORIZED ACH DEBIT TAX GUSTO" })],
+        [qboLine],
+        ACCOUNT,
+    );
+    assert.deepEqual(plan.mint, [0]);
+    assert.deepEqual(plan.possibleTwins, [{ sequence: 0, bankLineIds: ["bl-qbo"] }]);
+});
+
+test("ADOPTION: a QBO line whose tail contradicts is neither adopted nor reported", () => {
+    const qboLine = existing({ id: "bl-qbo", sourceOfRecord: "QBO", rawDescriptor: QBO_CARD.replace("XXXX1368", "XXXX5555"), normalizedPayee: cardObs().normalizedPayee });
+    const plan = planStatementAdoption([cardStmt()], [qboLine], ACCOUNT);
+    assert.equal(plan.adopt.size, 0);
+    assert.deepEqual(plan.possibleTwins, []);
 });

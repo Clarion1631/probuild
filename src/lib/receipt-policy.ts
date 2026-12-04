@@ -247,7 +247,10 @@ export const CARD_OWNERS: Record<string, ReceiptOwner> = {
 };
 
 export function resolveReceiptOwner(rawDescriptor: string): OwnerVerdict {
-    const match = /\bC#\s*(\d{4})\b/i.exec(rawDescriptor ?? "");
+    // `(?!\d)`, not `\b`: QuickBooks glues the next field onto the card
+    // ("C#6098DBT CRD", "C#6098POS CRE"), which `\b` refused, so those lines read
+    // as no card at all. Statement text ("C#6098 DBT CRD") resolves the same as before.
+    const match = /\bC#\s*(\d{4})(?!\d)/i.exec(rawDescriptor ?? "");
     if (match) {
         const tail = match[1];
         return { owner: CARD_OWNERS[tail] ?? "unassigned", cardTail: tail };

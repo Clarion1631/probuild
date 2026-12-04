@@ -38,7 +38,7 @@ import {
     type QboRestatementConflict,
     type QuarantinedTxn,
 } from "@/lib/bank-register-pull";
-import { BANK_LINE_IDENTITY_LOCK, bankLineIdentityPayee, planQboMint } from "@/lib/bank-line-mint";
+import { BANK_LINE_IDENTITY_LOCK, BANK_LINE_MINT_FLOOR_ENV, POSSIBLE_TWIN_DAYS, bankLineIdentityPayee, parseMintFloor, planQboMint } from "@/lib/bank-line-mint";
 import { bumpBankLedgerEpoch } from "@/lib/bank-ledger-epoch";
 import { bankLedgerIngestHandlers } from "@/app/api/integrations/bank-ledger/ingest/route";
 import { ambiguousGroupKey, bankLedgerReconcileHandlers } from "@/app/api/integrations/bank-ledger/reconcile/route";
@@ -669,11 +669,40 @@ async function mintFromQbo(
     account: string,
     deadlineAt?: number,
     exclude?: ReadonlySet<string>,
+): Promise<{ minted: number; skipped: Record<string, number>; complete: boolean; remainingCursor: string | null; possibleTwinObservationIds: string[] }> {
+    // THE MINT FLOOR. Unset is no floor. Any other value that is not a real
+    // date (blank included) skips THE MINT, loudly and on the record, rather
+    // than reading as "no floor", which would let the first enabled run mint
+    // straight back into statement history. It does not fail the pull: the
+    // register, reconcile and the freshness stamp have nothing to do with it.
+    const floorSetting = parseMintFloor(process.env[BANK_LINE_MINT_FLOOR_ENV]);
+    if (!floorSetting.ok) {
+        console.error(`[cron/bank-register-pull] ${BANK_LINE_MINT_FLOOR_ENV} is set but is not a valid YYYY-MM-DD date; mint skipped`);
+        return { minted: 0, skipped: { invalidMintFloor: 1 }, complete: true, remainingCursor: null, possibleTwinObservationIds: [] };
+    }
+    // The observations held as possible twins, gathered across batches for the
+    // logged summary.
+    const possibleTwinObservationIds = new Set<string>();
+    const result = await mintBatches(account, floorSetting.floor, possibleTwinObservationIds, deadlineAt, exclude);
+    return { ...result, possibleTwinObservationIds: [...possibleTwinObservationIds] };
+}
+
+async function mintBatches(
+    account: string,
+    floor: string | null,
+    possibleTwinObservationIds: Set<string>,
+    deadlineAt?: number,
+    exclude?: ReadonlySet<string>,
 ): Promise<{ minted: number; skipped: Record<string, number>; complete: boolean; remainingCursor: string | null }> {
     // The START of the oldest allowed day, not an instant 60 days ago:
     // `postedDate` is a `@db.Date` at UTC midnight, so an instant boundary
     // silently drops the whole of its own oldest day and moves every run.
     const since = registerWindowStart(new Date(), MINT_LOOKBACK_DAYS);
+    // The possible-twin hold looks POSSIBLE_TWIN_DAYS either side of an
+    // observation, so the statement lines it compares against start that much
+    // before the window; only FREE ones are read from that margin (their own
+    // observations are outside the window, so a claimed one would look free).
+    const holdSince = new Date(since.getTime() - POSSIBLE_TWIN_DAYS * 86_400_000);
     let minted = 0;
     let remainingCursor: string | null = null;
     const skipped: Record<string, number> = {};
@@ -720,10 +749,16 @@ async function mintFromQbo(
                         // the qbTxnId for a QBO_REGISTER row.
                         ...(exclude && exclude.size > 0 ? { sourceLineId: { notIn: [...exclude] } } : {}),
                     },
-                    select: { id: true, account: true, postedDate: true, amountCents: true, rawDescriptor: true, checkNumber: true, clearedStatus: true, bankLineId: true },
+                    select: { id: true, account: true, postedDate: true, amountCents: true, rawDescriptor: true, checkNumber: true, clearedStatus: true, bankLineId: true, sourceLineId: true },
                 }),
                 tx.bankLine.findMany({
-                    where: { account, postedDate: { gte: since } },
+                    where: {
+                        account,
+                        OR: [
+                            { postedDate: { gte: since } },
+                            { postedDate: { gte: holdSince, lt: since }, sourceOfRecord: "STATEMENT", observations: { none: { source: "QBO_REGISTER" } } },
+                        ],
+                    },
                     select: { id: true, account: true, postedDate: true, amountCents: true, rawDescriptor: true, checkNumber: true, sourceOfRecord: true, qbTxnId: true },
                 }),
             ]);
@@ -739,6 +774,7 @@ async function mintFromQbo(
                     checkNumber: row.checkNumber,
                     clearedStatus: row.clearedStatus,
                     bankLineId: row.bankLineId,
+                    qbTxnId: row.sourceLineId,
                 })),
                 existingLines.map(row => ({
                     id: row.id,
@@ -749,8 +785,10 @@ async function mintFromQbo(
                     normalizedPayee: bankLineIdentityPayee({ memo: row.rawDescriptor }),
                     checkNumber: row.checkNumber,
                     sourceOfRecord: row.sourceOfRecord,
+                    rawDescriptor: row.rawDescriptor,
                 })),
                 new Date(),
+                { floor },
             );
 
             const slice = plan.mint.slice(0, MINT_BATCH_SIZE);
@@ -782,6 +820,7 @@ async function mintFromQbo(
             return {
                 mintedHere,
                 skipped: plan.skipped,
+                held: plan.possibleTwins.map(hold => hold.observationId),
                 more: plan.mint.length > slice.length,
                 // The oldest observation still waiting, so a truncated run can
                 // say WHERE it stopped rather than merely that it did.
@@ -791,6 +830,7 @@ async function mintFromQbo(
 
         minted += result.mintedHere;
         for (const [key, value] of Object.entries(result.skipped)) skipped[key] = value;
+        for (const id of result.held) possibleTwinObservationIds.add(id);
         if (!result.more) return { minted, skipped, complete: true, remainingCursor: null };
         remainingCursor = result.nextId;
     }
@@ -982,6 +1022,14 @@ async function runPull() {
                 ambiguous: result.ambiguous,
                 ambiguousStale: result.ambiguousStale,
                 pairedByOrder: result.pairedByOrder,
+                // Reported into the logged summary, never gating: see
+                // reconcileCrossSource. `??` because a stubbed reconcile may
+                // predate the tier.
+                crossSourceProposed: result.crossSource?.length ?? 0,
+                crossSourceLinked: result.crossSourceLinked ?? 0,
+                crossSourceUnresolvedObservationIds: result.crossSourceUnresolvedObservationIds ?? [],
+                crossSourceExcludedForConflict: result.crossSourceExcludedForConflict ?? 0,
+                crossSourceSkipped: result.crossSourceSkipped ?? null,
             };
         },
 

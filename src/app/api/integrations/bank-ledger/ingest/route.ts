@@ -687,8 +687,10 @@ const handlers = createBankLedgerIngestHandlers({
                 // already minted a canonical line for some of these
                 // transactions. Minting a second one would be the dual-identity
                 // failure that the "statements only" rule used to prevent, so a
-                // statement line that matches a QBO-minted line EXACTLY
-                // (account+date+amount+payee+check#) attaches to it and flips
+                // statement line that matches a QBO-minted line (EXACTLY on
+                // account+date+amount+payee+check#, or else by the cross-source
+                // rule: same account+date+amount plus an equal check number or
+                // card-auth tail, unique both ways) attaches to it and flips
                 // sourceOfRecord to STATEMENT instead of creating a twin.
                 //
                 // Read inside the transaction, so a mint committing between a
@@ -708,6 +710,7 @@ const handlers = createBankLedgerIngestHandlers({
                         amountCents: line.amountCents,
                         normalizedPayee: bankLineIdentityPayee({ memo: line.rawDescriptor }),
                         checkNumber: line.checkNumber,
+                        rawDescriptor: line.rawDescriptor,
                     })),
                     adoptable.map(row => ({
                         id: row.id,
@@ -719,6 +722,7 @@ const handlers = createBankLedgerIngestHandlers({
                         normalizedPayee: bankLineIdentityPayee({ memo: row.rawDescriptor }),
                         checkNumber: row.checkNumber,
                         sourceOfRecord: row.sourceOfRecord,
+                        rawDescriptor: row.rawDescriptor,
                     })),
                     input.account,
                 );
@@ -726,6 +730,11 @@ const handlers = createBankLedgerIngestHandlers({
                     // Reported, never guessed: those lines mint as they always
                     // did, and the stale QBO line stays visible for a human.
                     console.warn("[bank-ledger/ingest] ambiguous adoption groups", adoptionPlan.ambiguous.length);
+                }
+                if (adoptionPlan.possibleTwins.length > 0) {
+                    // Same policy: the statement line mints, and the QBO line it
+                    // probably duplicates is named so a human can retire it.
+                    console.warn("[bank-ledger/ingest] possible QBO twins left unadopted", JSON.stringify(adoptionPlan.possibleTwins));
                 }
 
                 const statementImport = await tx.statementImport.create({

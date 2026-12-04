@@ -992,7 +992,7 @@ export interface BankRegisterPullDependencies {
         ambiguousStale?: ReconcileAmbiguousGroup[];
         /** Equal-cardinality groups paired deterministically by sorted order, recorded for audit. */
         pairedByOrder?: ReconcilePairedGroup[];
-    } | null>;
+    } & CrossSourceReconcileReport | null>;
     /**
      * Mints canonical BankLines from still-unlinked QBO observations
      * (Justin decision 3). Optional and OFF by default: the caller only
@@ -1013,6 +1013,8 @@ export interface BankRegisterPullDependencies {
         complete?: boolean;
         /** Where it stopped, when it stopped early. */
         remainingCursor?: string | null;
+        /** Observations held as possible twins of a statement line. */
+        possibleTwinObservationIds?: string[];
     } | null>;
     now?(): number;
     /** Wall clock, injectable so the absolute deadline is testable. Defaults to Date.now. */
@@ -1168,7 +1170,7 @@ export interface BankRegisterPullSummary {
         ambiguous?: ReconcileAmbiguousGroup[];
         ambiguousStale?: ReconcileAmbiguousGroup[];
         pairedByOrder?: ReconcilePairedGroup[];
-    } | null;
+    } & CrossSourceReconcileReport | null;
     /** The point this run resumed FROM, when it resumed. */
     resumedAfter?: { postedDate: string; qbTxnId: string } | null;
     /** The point the NEXT run should resume from, when this one stopped early. */
@@ -1207,7 +1209,26 @@ export interface BankRegisterPullSummary {
         skipped: Record<string, number>;
         complete?: boolean;
         remainingCursor?: string | null;
+        /** Observations held as possible twins of a statement line, for a human to resolve. */
+        possibleTwinObservationIds?: string[];
     } | null;
+}
+
+/**
+ * What reconcile's cross-source tier did, carried into the logged summary.
+ * Reported only: none of it gates the run or the freshness stamp.
+ */
+export interface CrossSourceReconcileReport {
+    /** Cross-source links proposed this run. */
+    crossSourceProposed?: number;
+    /** Of those, how many the guard let persist. */
+    crossSourceLinked?: number;
+    /** Observations that corroborated a line, but not one-to-one: left unlinked. */
+    crossSourceUnresolvedObservationIds?: string[];
+    /** Unlinked observations kept out of the tier because they are restatement conflicts. */
+    crossSourceExcludedForConflict?: number;
+    /** Why the tier did not run at all, when it did not. */
+    crossSourceSkipped?: string | null;
 }
 
 /**
