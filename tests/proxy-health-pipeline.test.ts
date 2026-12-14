@@ -306,7 +306,7 @@ test("round 50: a blocked dispatch says WHICH refusal it is", async () => {
 
 /**
  * The emailed contract link carries its access token in the query string and
- * sets no cookie. The 2026-12-13 Boe revised contract could not be signed: the
+ * sets no cookie. A revised contract sent 2026-12-13 could not be signed: the
  * proxy refused approveContract with server-action-blocked, which the browser
  * showed as "An unexpected response was received from the server". The token
  * counts as session evidence on the exact contract page only; the actions

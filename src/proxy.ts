@@ -232,7 +232,7 @@ function serverActionBlocked() {
  * no cookie: the contract's own access token is its session evidence. Without
  * this, a client opening that link could never sign — approveContract and
  * markContractViewed were refused here with a 403 the browser showed as "An
- * unexpected response was received from the server" (Boe revised contract,
+ * unexpected response was received from the server" (a revised contract,
  * 2026-12-13). Same strength as the cookie rule (presence, not validity): both
  * actions verify the token against the contract themselves. Exact single-segment
  * path only, so no other portal page gains anything from a `?token=`.
