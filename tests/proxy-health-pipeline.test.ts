@@ -312,7 +312,7 @@ test("round 50: a blocked dispatch says WHICH refusal it is", async () => {
  * counts as session evidence on the exact contract page only; the actions
  * themselves still verify it against the contract.
  */
-test("a cookieless contract magic link may dispatch its own page's actions", async () => {
+test("a cookieless contract magic link passes the proxy's dispatch gate", async () => {
     await inProduction(async () => {
         const { default: proxy } = await loadProxy();
         const { NextRequest } = await import("next/server");

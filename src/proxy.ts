@@ -233,9 +233,11 @@ function serverActionBlocked() {
  * this, a client opening that link could never sign — approveContract and
  * markContractViewed were refused here with a 403 the browser showed as "An
  * unexpected response was received from the server" (a revised contract,
- * 2026-12-13). Same strength as the cookie rule (presence, not validity): both
- * actions verify the token against the contract themselves. Exact single-segment
- * path only, so no other portal page gains anything from a `?token=`.
+ * 2026-12-13). Same strength as the cookie rule (presence, not validity): like a
+ * forged cookie, a forged `?token=` lets ANY global action id dispatch here, so
+ * every action must still authorize itself. The two contract actions match the
+ * token as a string against the contract (non-strings are refused, see
+ * tests/contract-action-arg-types.test.ts). Exact single-segment path only.
  */
 const CONTRACT_MAGIC_LINK_PATH = /^\/portal\/contracts\/[^/]+\/?$/;
 
