@@ -227,10 +227,28 @@ function serverActionBlocked() {
     });
 }
 
+/**
+ * The emailed contract link (`/portal/contracts/<id>?token=<accessToken>`) sets
+ * no cookie: the contract's own access token is its session evidence. Without
+ * this, a client opening that link could never sign — approveContract and
+ * markContractViewed were refused here with a 403 the browser showed as "An
+ * unexpected response was received from the server" (a revised contract,
+ * 2026-12-13). Same strength as the cookie rule (presence, not validity): like a
+ * forged cookie, a forged `?token=` lets ANY global action id dispatch here, so
+ * every action must still authorize itself. The two contract actions match the
+ * token as a string against the contract (non-strings are refused, see
+ * tests/contract-action-arg-types.test.ts). Exact single-segment path only.
+ */
+const CONTRACT_MAGIC_LINK_PATH = /^\/portal\/contracts\/[^/]+\/?$/;
+
 export function mayDispatchAction(req: any, pathname: string): boolean {
     const tree = ANONYMOUS_ACTION_COOKIE.find((t) => t.pattern.test(pathname));
     if (!tree) return false;
     if (req?.cookies?.get?.(tree.cookie)?.value) return true;
+    if (CONTRACT_MAGIC_LINK_PATH.test(pathname)) {
+        const token = req?.nextUrl?.searchParams?.get?.("token");
+        if (typeof token === "string" && token.trim() !== "") return true;
+    }
     return hasNextAuthSessionCookie(req);
 }
 

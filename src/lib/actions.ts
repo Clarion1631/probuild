@@ -2331,6 +2331,10 @@ export async function markContractViewed(contractId: string, accessToken?: strin
     // matching accessToken (magic-link path, no session) or the logged-in portal session
     // resolves to the exact client that owns the lead/project. Unknown callers get a
     // silent no-op (idempotent) to avoid leaking existence via a thrown error.
+    // Server-action arguments arrive as arbitrary JSON: an object such as {"not":null}
+    // would become a Prisma filter and match any contract. Only strings are accepted.
+    if (typeof contractId !== "string" || !contractId) return;
+    if (typeof accessToken !== "string") accessToken = undefined;
     const sessionClientId = await resolveSessionClientId();
 
     const ownershipClauses: any[] = [];
@@ -7190,6 +7194,10 @@ export async function approveContract(contractId: string, signatureName: string,
     // a portal session whose email resolves to exactly one Client row that owns the
     // lead/project. Duplicate emails collapse to null (see resolveSessionClientId).
     // Unknown callers get "Contract not found" so we don't leak existence.
+    // Server-action arguments arrive as arbitrary JSON: an object such as {"not":null}
+    // would become a Prisma filter and match any contract. Only strings are accepted.
+    if (typeof contractId !== "string" || !contractId) throw new Error("Contract not found");
+    if (typeof accessToken !== "string") accessToken = undefined;
     const sessionClientId = await resolveSessionClientId();
 
     const ownershipClauses: any[] = [];

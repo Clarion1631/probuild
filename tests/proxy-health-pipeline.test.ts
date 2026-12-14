@@ -303,3 +303,46 @@ test("round 50: a blocked dispatch says WHICH refusal it is", async () => {
         assert.match(await response.text(), /server-action-blocked/);
     });
 });
+
+/**
+ * The emailed contract link carries its access token in the query string and
+ * sets no cookie. A revised contract sent 2026-12-13 could not be signed: the
+ * proxy refused approveContract with server-action-blocked, which the browser
+ * showed as "An unexpected response was received from the server". The token
+ * counts as session evidence on the exact contract page only; the actions
+ * themselves still verify it against the contract.
+ */
+test("a cookieless contract magic link passes the proxy's dispatch gate", async () => {
+    await inProduction(async () => {
+        const { default: proxy } = await loadProxy();
+        const { NextRequest } = await import("next/server");
+        const dispatch = async (url: string) => (await proxy(
+            new NextRequest(url, { method: "POST", headers: { "next-action": "deadbeef" } }),
+            { waitUntil() {} } as any,
+        )) as Response;
+
+        for (const url of [
+            "https://probuild.test/portal/contracts/abc?token=t0k",
+            "https://probuild.test/portal/contracts/abc/?token=t0k",
+        ]) {
+            const response = await dispatch(url);
+            assert.notEqual(response.status, 403, url);
+            assert.equal(response.headers.get("x-probuild-refusal"), null, url);
+        }
+
+        for (const url of [
+            "https://probuild.test/portal/contracts/abc",
+            "https://probuild.test/portal/contracts/abc?token=",
+            "https://probuild.test/portal/contracts/abc?token=%20%20",
+            "https://probuild.test/portal/contracts?token=t0k",
+            "https://probuild.test/portal/contracts/abc/extra?token=t0k",
+            "https://probuild.test/portal/estimates/abc?token=t0k",
+            "https://probuild.test/portal?token=t0k",
+            "https://probuild.test/sub-portal/projects/abc?token=t0k",
+            "https://probuild.test/api/version?token=t0k",
+        ]) {
+            const response = await dispatch(url);
+            assert.equal(response.status, 403, url);
+        }
+    });
+});
